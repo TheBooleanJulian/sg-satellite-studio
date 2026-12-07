@@ -1,0 +1,157 @@
+<div align="center">
+
+# SG Satellite Studio
+
+**Turns an animation into a photomosaic of real, traceable Sentinel-2 satellite imagery of Singapore. First showcase: Bad Apple!!**
+
+<!-- tbj:badges:start · managed by tbj-brand — edits inside are overwritten -->
+[![License](https://img.shields.io/badge/license-AGPLv3%20%2F%20Commercial-00E5FF)](LICENSE)
+[![thebooleanjulian.dev](https://img.shields.io/badge/by-thebooleanjulian.dev-05060D)](https://thebooleanjulian.dev)
+<!-- tbj:badges:end -->
+
+</div>
+
+---
+
+## What it does
+
+SG Satellite Studio rebuilds every frame of a video out of real satellite photos of Singapore.
+Each cell of each frame is a patch of actual ground: forest for black, reclaimed sand and port
+for white, water and suburbs in between. Every cell records where on the island it came from,
+which Sentinel-2 scene and date, and under what licence. Nothing is AI-generated or synthetic.
+
+The first showcase is *Bad Apple!! — Singapore Satellite Edition*. Any MP4, MOV, WebM or GIF
+animation works.
+
+## Features
+
+- **Real imagery pipeline:** Sentinel-2 L2A scenes from the open Earth Search catalogue. Only the
+  Singapore window is downloaded. Scenes are reprojected to SVY21 (EPSG:3414) at their native
+  10 m GSD, with per-pixel cloud and shadow masking.
+- **Singapore-wide coverage:** the coverage boundary comes from URA's planning areas, offshore
+  islands included. Tiles are linked to planning areas by spatial intersection.
+- **Traceable tile library:** each tile stores its footprint, scene, acquisition date, GSD,
+  quality scores, licence and checksum, in SQLite plus a feature matrix.
+- **Tile zoom and rotation:** `--zooms 0.5,1,2` zooms out or in on the ground; `--rotations
+  0,90,180,270` (any angle) turns the footprint. Variants are resampled from the scene along their
+  true rotated or scaled footprint and recorded as such.
+- **Photomosaic engine:** luminance and sub-cell layout matching, then an optimal global
+  assignment so no tile repeats within a frame. Reuse and temporal-stability terms are built in.
+  Runs are deterministic.
+- **Video ingestion:** `fetch-video` (via yt-dlp) and `extract-frames` (FFmpeg) store exact
+  timestamps for every processed frame.
+- **Manifests:** JSON and CSV per output, with every cell's tile id, coordinates, planning areas,
+  scene, date and licence, plus contact sheets and comparison images.
+- **Inspection:** coverage statistics, a footprint GeoJSON, an atlas image and benchmarks.
+
+## Tech Stack
+
+Python 3.12 · NumPy · SciPy (`linear_sum_assignment`) · Pillow · rasterio (bundled GDAL) ·
+Shapely · pyproj · FFmpeg · SQLite. Optional: yt-dlp. Dev: pytest and ruff.
+
+## Screenshots
+
+![Target vs. mosaic](docs/poc/silhouette-32x32-comparison.jpg)
+*Synthetic test target (left) and its 32×32 mosaic of 1,024 distinct Singapore tiles (right).*
+
+![Library atlas](docs/poc/library-atlas.jpg)
+*The tile library drawn at its true locations.*
+
+*Both images contain modified Copernicus Sentinel data 2023, 2025, 2026.*
+
+## Quick Start
+
+```bash
+uv venv --python 3.12 .venv            # or: py -3.12 -m venv .venv
+uv pip install --python .venv/Scripts/python.exe -r requirements-dev.txt
+PY=.venv/Scripts/python.exe            # .venv/bin/python on Linux/macOS
+
+$PY -m sg_satellite.cli doctor                   # environment, data and network check
+$PY -m sg_satellite.cli fetch-boundary           # URA planning areas (data.gov.sg)
+$PY -m sg_satellite.cli ingest --max-scenes 4    # ~50 MB per scene, reprojected to SVY21
+$PY -m sg_satellite.cli build-library            # 480x270 m tiles -> library "sg-s2"
+$PY -m sg_satellite.cli coverage                 # stats, GeoJSON and atlas in output/
+$PY -m sg_satellite.cli mosaic --input tests/fixtures/targets/silhouette_card.png --output output/card.png
+
+# Animation frames
+$PY -m sg_satellite.cli fetch-video --url "https://youtu.be/FtutLA63Cp8" --name bad-apple   # needs yt-dlp
+$PY -m sg_satellite.cli extract-frames --name bad-apple                                    # 6,572 PNGs + frames.json
+$PY -m sg_satellite.cli mosaic --input data/source/animations/bad-apple/frames/frame_001000.png --output output/frame1000.png
+```
+
+Only fetch and process videos you have the right to use. Fetched media stays in the git-ignored
+`data/` folder.
+
+## Configuration
+
+No API keys are needed; both data sources are anonymous. Optional environment variables are listed
+in `.env.example`:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SGS_DATA_DIR` | `./data` | boundaries, scenes, libraries and animations |
+| `SGS_STAC_URL` | Earth Search v1 | STAC API for the Sentinel-2 provider |
+| `SGS_STAC_COLLECTION` | `sentinel-2-c1-l2a` | STAC collection |
+
+Main knobs:
+- `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
+- `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights`, `--duplicates`, `--candidates`, `--lum-correction`
+
+## Project Structure
+
+```
+sg_satellite/            engine + CLI (python -m sg_satellite.cli)
+  ingestion/             provider interface, Sentinel-2 adapter, synthetic test provider
+  boundary.py geo.py     Singapore boundary, CRS transforms
+  prepare.py library.py  reprojection, tiling (zoom/rotation variants), catalogue build
+  features.py matching.py composition.py manifest.py
+  video.py               fetch / probe / frame extraction
+  coverage.py benchmark.py targets.py pipeline.py cli.py
+scripts/                 evaluation helpers
+tests/                   unit, integration (synthetic fixtures), opt-in network tests
+docs/                    spec, architecture, sources, licensing, plan, PoC report
+data/ output/            local only, git-ignored
+```
+
+## Status & Roadmap
+
+- [x] M0 setup · [x] M1 satellite tile library · [x] M2 single-frame mosaic
+- [x] Tile zoom and rotation variants · [x] Video fetch and frame extraction
+- [ ] M3 matching optimisation and short rendered segment (next)
+- [ ] M4 full Bad Apple!! render with audio
+- [ ] M5 map of each frame's tile locations · [ ] M6 web app · [ ] M7 hardening
+
+Details: [docs/development-plan.md](docs/development-plan.md) and
+[docs/poc-report.md](docs/poc-report.md). Further docs: [architecture](docs/architecture.md),
+[imagery sources](docs/imagery-sources.md), [licensing](docs/licensing.md), [spec](docs/spec.md).
+
+Tests: `$PY -m pytest` (offline) and `$PY -m pytest -m network` (live catalogue check).
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
+## Data attribution
+
+Output built from the Sentinel-2 library must carry *"Contains modified Copernicus Sentinel data
+[year(s)]"*; each manifest's `attribution` field lists the exact years. The coverage boundary
+contains information from URA's Master Plan 2019 Planning Area Boundary (No Sea), accessed from
+data.gov.sg under the Singapore Open Data Licence v1.0. Bad Apple!! is not included in this
+repository; its rights belong to their holders.
+
+<!-- tbj:license:start · managed by tbj-brand — edits inside are overwritten -->
+## License
+
+This project is dual licensed.
+
+- **Community Edition** — [GNU Affero General Public License v3 (AGPLv3)](LICENSE). Free to use, modify, and self-host. If you distribute a modified version or run it as a network service, you must make the corresponding source available.
+- **Commercial License** — for organisations that want to embed, modify, or distribute this software without AGPLv3's obligations. See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
+<!-- tbj:license:end -->
+
+<!-- tbj:footer:start · managed by tbj-brand — edits inside are overwritten -->
+---
+
+<div align="center">
+<sub>Built by <a href="https://github.com/TheBooleanJulian">@TheBooleanJulian</a> · <a href="https://thebooleanjulian.dev">thebooleanjulian.dev</a></sub>
+</div>
+<!-- tbj:footer:end -->

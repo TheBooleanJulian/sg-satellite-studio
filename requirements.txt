@@ -1,0 +1,7 @@
+# Runtime dependencies (Python 3.12). Each one is justified in docs/architecture.md.
+numpy==2.5.5
+scipy==1.18.1
+pillow==13.0.0
+rasterio==1.5.2
+shapely==2.2.0
+pyproj==3.8.0

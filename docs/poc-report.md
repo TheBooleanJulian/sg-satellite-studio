@@ -1,9 +1,9 @@
-# Proof-of-concept report: Milestones 1–2 (2026-12-07)
+# Proof-of-concept report: Milestones 1–4 (2026-12-07, updated 2026-12-08)
 
 **Question:** can real Singapore satellite imagery produce a convincing photomosaic?
-**Answer:** for a single high-contrast frame, yes. At 24×24 to 32×32 cells, silhouettes are clearly
-recognisable, and every cell traces to a real 480×270 m patch of Singapore. A real animated
-sequence has not been tested yet (Milestone 3).
+**Answer:** yes. At 24×24 to 32×32 cells, single-frame silhouettes are clearly recognisable
+(sections 2 and 5), and so is the full 3:39 Bad Apple!! render (section 6, mean layout r 0.963).
+Every cell traces to a real 480×270 m patch of Singapore.
 
 ## 1. Tile library (`sg-s2`)
 
@@ -149,10 +149,57 @@ What I saw by eye:
 Library builds: base ~1 min, 4 rotations ~5 min (24,776 tiles, 309 MB), 3 zooms ~8 min
 (32,171 tiles, 401 MB).
 
-## 6. Recommended next steps
+## 6. Milestone 3–4 (2026-12-08): animation
 
-1. Milestone 3: render a short segment of the real Bad Apple!! (frames are already extracted) and
-   judge recognisability and flicker on real motion. Use the rotation library.
-2. Speed up matching (1.8 s/frame base, ~10 s/frame with rotations) before the full 6,572-frame run.
-3. Decide on within-frame duplicate policy for white-heavy frames, after seeing real frames.
-4. Optional: ingest 2–4 more clear scenes to fill the 2% gap and diversify dates.
+### Matching modes on a real clip
+Bad Apple!! from 0:30, 4 s (120 frames), rotation library `sg-s2-r4` (24,776 tiles), 32×32 grid,
+1920×1080. Flicker is counted per frame: *tile changes* are cells whose tile changed; *unwarranted*
+changes are tile changes in cells whose target did not change since the previous frame (layout
+change ≤ 0.02).
+
+| Mode | layout r | lum err | tile changes | unwarranted | s/frame |
+|---|---|---|---|---|---|
+| Sticky 0.08, unique tiles (default) | 0.955 | 0.030 | 88.8 | 0.09 | 0.39 |
+| Sticky 0.08, unique places | 0.917 | 0.060 | 89.0 | 0.08 | 0.58 |
+| Sticky 0.04, unique places | 0.917 | 0.059 | 93.6 | 0.05 | 0.41 |
+| Re-solve every frame, temporal 0.02, unique places | 0.918 | 0.059 | 75.7 | 2.97 | 3.42 |
+
+On average 101 of 1,024 cells changed target per frame.
+
+What this shows:
+- **Sticky cells cost no quality.** Layout r matches re-solving every frame (0.917 vs 0.918) at
+  6–9× the speed, and stray changes in still areas drop from about 3 per frame to under 0.1.
+  Re-solving makes fewer changes in total only because its temporal bonus holds tiles in moving
+  cells too.
+- **Place uniqueness is expensive.** Banning a second rotation of the same place halves the pool
+  of bright tiles (about 600 bright places), so luminance error doubles. By eye, its white areas
+  are greyer with some water tiles. Unique tiles gives a brighter, cleaner silhouette, but the
+  same bright places, mainly Tuas container rows, recur in other orientations. Unique tiles is
+  the default; `--unique-by location` is there for a more varied look.
+
+### Full video
+`animate --name bad-apple --library sg-s2-r4` (all defaults): 6,572 frames, 3:39, 1920×1080 at
+30 fps with the source audio. The render took 45 minutes on the 16-thread desktop.
+
+| Measure | Result |
+|---|---|
+| Time per frame | 0.41 s: target 0.09, match 0.32, compose 0.007 (+ x264 in parallel) |
+| Distinct tiles used over the video | 10,030 of 24,776 |
+| Mean layout r (6,468 frames; 104 flat frames have none) | **0.963** (10th percentile 0.939) |
+| Mean luminance error | 0.021 (90th percentile 0.037) |
+| Cells re-matched per frame | 120 of 1,024 on average; 0 on still frames |
+| Unwarranted tile changes per frame | 0.55 on average |
+| Outputs | MP4 274 MB (CRF 18), comparison MP4 104 MB, manifest 79 MB |
+
+The lowest layout r values (frames 4595–4598, r ≈ 0) are near-black fade frames where shape
+correlation is meaningless. By eye: silhouettes, hair and thin props (a scythe, an arm) read
+clearly at full speed; black areas are a calm forest texture; the stray changes mostly come from
+sticky anchors catching up after slow drift. Renders are not committed or published (copyright).
+
+## 7. Recommended next steps
+
+1. Decide the look: unique tiles (default) or unique places. A soft geographic-spread penalty,
+   between the two, is not built yet.
+2. Optional: 2–4 more clear scenes, mainly to add bright tiles (fewer repeats) and fill the 2% gap.
+3. Milestone 5: a map of where each frame's tiles come from (the manifest already has it).
+4. Resume support for long renders, if 45 minutes ever becomes a problem.

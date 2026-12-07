@@ -169,3 +169,8 @@ def test_threaded_cost_matrix_matches_single_thread():
     )
     pair = M.pair_cost(a[:50], b, w)
     np.testing.assert_allclose(pair, np.diag(M.cost_matrix(a[:50], b, w)), rtol=1e-6)
+
+
+def test_correlation_is_none_for_a_flat_frame():
+    flat = np.full(50, 0.14, dtype=np.float32) + np.float32(1e-8) * np.arange(50)
+    assert M._corr(flat, np.linspace(0, 1, 50)) is None

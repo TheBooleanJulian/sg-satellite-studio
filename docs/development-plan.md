@@ -33,7 +33,7 @@ Milestones follow spec section 20.
 - [x] `--unique-by location`: no repeated *place* within a frame across rotations/zooms/dates
 - [x] Optional temporal matching: sticky cells (default) and the `temporal` weight (`--sticky off`)
 - [x] Flicker metrics per frame (tile changes, target-changed cells, unwarranted changes)
-- [x] Rendered segments from the real video with visual comparisons (PoC report section 7)
+- [x] Rendered segments from the real video with visual comparisons (PoC report section 6)
 - [x] Speed: about 0.4 s per 1080p frame with the 24,776-tile rotation library
 - [ ] Soft geographic diversity penalty (spread places across Singapore). Only the hard
       per-location rule exists. It cost noticeable brightness accuracy, so a soft version is

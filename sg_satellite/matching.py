@@ -306,9 +306,10 @@ def match_frame(
 
 
 def _corr(x: np.ndarray, y: np.ndarray) -> float | None:
-    if x.std() < 1e-9 or y.std() < 1e-9:
+    if x.std() < 1e-6 or y.std() < 1e-6:  # flat (e.g. an all-black frame): undefined
         return None
-    return float(np.corrcoef(x, y)[0, 1])
+    r = float(np.corrcoef(x, y)[0, 1])
+    return r if np.isfinite(r) else None
 
 
 def frame_metrics(target: np.ndarray, chosen: np.ndarray, cost: np.ndarray) -> dict:

@@ -117,10 +117,42 @@ the intended anti-flicker effect. Flicker has not yet been judged on real video.
    every manifest. Bad Apple!! video and audio must come from the user, who is responsible for
    rights. The NUS 2023 mosaic is excluded (non-commercial terms).
 
-## 5. Recommended next steps
+## 5. Follow-up (2026-12-08): tile zoom/rotation and real Bad Apple!! frames
 
-1. Milestone 3: render a short segment of the real Bad Apple!! that you supply, and judge
-   recognisability and flicker on real motion.
-2. Speed up matching (currently 1.8 s/frame) before the full ~6,500-frame run.
+Bad Apple!! was fetched locally with `fetch-video` (480×360, 30 fps, 3:39) and decoded with
+`extract-frames` into 6,572 timestamped frames in 12 s. Frames and renders are not committed
+(copyright). Two real frames were tested at 32×32, 1920×1080:
+- **Frame 3240:** white figure on black.
+- **Frame 6500:** black figure holding the apple, on white. Its large white area is the hard case.
+
+| Library | Tiles | Frame 3240 layout r / lum err | Frame 6500 layout r / lum err | Match time / frame |
+|---|---|---|---|---|
+| `sg-s2` (base: zoom 1, 0°) | 6,188 | 0.958 / 0.031 | 0.901 / 0.073 | ~3–4 s |
+| `sg-s2-r4` (rotations 0/90/180/270) | 24,776 | 0.982 / 0.009 | 0.955 / 0.031 | ~10 s (6 s with `--candidates 200`) |
+| `sg-s2-z3` (zooms 0.5/1/2) | 32,171 | 0.989 / 0.008 | 0.971 / 0.025 | ~13 s |
+
+Times were measured while another library build was running, so they are pessimistic.
+
+What I saw by eye:
+- **Base:** recognisable. The white field is patchy because there aren't enough bright tiles.
+- **Rotations:** clearly better. The white field is brighter and more even, the silhouette edge is
+  cleaner, and full 10 m detail is kept. The cost: the same bright places, such as Tuas port's
+  container rows, recur in different orientations within a frame. Uniqueness is per tile, not per
+  patch of ground.
+- **Zooms:** the best metrics, but the matcher picks zoomed-in (240×135 m, 24×14 px) tiles for 87%
+  of cells because they are more uniform. They are upscaled about 2.5× on display, so the mosaic
+  looks smoother but blurrier and less "satellite". Zoom-out tiles (960 m) are rarely chosen.
+- **Recommendation for the showcase:** a rotation library at zoom 1, plus a per-location
+  uniqueness option (one variant per footprint per frame) to remove visible near-repeats. That
+  option is not built yet; it is Milestone 3 work.
+
+Library builds: base ~1 min, 4 rotations ~5 min (24,776 tiles, 309 MB), 3 zooms ~8 min
+(32,171 tiles, 401 MB).
+
+## 6. Recommended next steps
+
+1. Milestone 3: render a short segment of the real Bad Apple!! (frames are already extracted) and
+   judge recognisability and flicker on real motion. Use the rotation library.
+2. Speed up matching (1.8 s/frame base, ~10 s/frame with rotations) before the full 6,572-frame run.
 3. Decide on within-frame duplicate policy for white-heavy frames, after seeing real frames.
 4. Optional: ingest 2–4 more clear scenes to fill the 2% gap and diversify dates.

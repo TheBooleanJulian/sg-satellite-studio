@@ -142,6 +142,8 @@ def scan_scene(scene_dir: Path, coverage_svy21, cfg: TilingConfig) -> tuple[list
     near_bad = distance_transform_edt(~bad) <= radius_px if radius_px > 0 else bad
     valid = np.isin(quality, VALID_CLASSES) & ~near_bad
     near_bad_u8, valid_u8 = near_bad.astype(np.uint8), valid.astype(np.uint8)
+    # float copy made once per scene, only when resampled variants are requested
+    image_f = image.astype(np.float32) if cfg.variants() != [(1.0, 0.0)] else None
 
     tiles, skipped_outside = [], 0
     for zoom, rot in cfg.variants():
@@ -192,9 +194,7 @@ def scan_scene(scene_dir: Path, coverage_svy21, cfg: TilingConfig) -> tuple[list
                     else:
                         rgb = np.stack(
                             [
-                                np.clip(
-                                    np.rint(_sample(image[b].astype(np.float32), coords, 1)), 0, 255
-                                )
+                                np.clip(np.rint(_sample(image_f[b], coords, 1)), 0, 255)
                                 for b in range(3)
                             ]
                         ).astype(np.uint8)

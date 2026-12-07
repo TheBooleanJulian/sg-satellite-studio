@@ -440,5 +440,22 @@ class Library:
             raise ValueError("features.npz and catalog.sqlite disagree; rebuild the library")
         return cls(p, info, ids, npz["features"], npz["rgb"], tiles, srcs)
 
+    def location_groups(self) -> np.ndarray:
+        """Ground-location id (0..G-1) per tile, for ``unique_by="location"`` matching.
+
+        A location is the base-grid footprint (zoom 1 tile size and stride) containing the tile's
+        centre, so every rotation, zoom and acquisition date of one place shares an id. A zoom-out
+        tile overlaps several base footprints but is grouped with the one under its centre.
+        """
+        tiling = self.info["tiling"]
+        sw = tiling.get("stride_w_m") or tiling["tile_w_m"]
+        sh = tiling.get("stride_h_m") or tiling["tile_h_m"]
+        keys = []
+        for t in self.tiles:
+            x0, y0, x1, y1 = t["bounds_svy21"]
+            keys.append((int(np.floor((x0 + x1) / 2 / sw)), int(np.floor((y0 + y1) / 2 / sh))))
+        _, inverse = np.unique(np.array(keys), axis=0, return_inverse=True)
+        return inverse.ravel().astype(np.int64)
+
     def tile_image(self, i: int) -> Image.Image:
         return Image.open(self.path / self.tiles[i]["image_path"]).convert("RGB")

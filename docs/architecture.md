@@ -1,6 +1,6 @@
 # Architecture
 
-## Shape today (Milestones 0–2)
+## Shape today (Milestones 0–4)
 
 The project is a Python engine package, `sg_satellite`, with a CLI front end. The spec's `engine/` maps to this
 package; `apps/web`, `services/api` and `services/worker` do not exist yet (Milestones 4–6).
@@ -12,6 +12,9 @@ library:  global SVY21 tile grid -> quality stats -> best acquisition per footpr
           -> tiles/*.png (native px), previews/*.webp, features.npz, catalog.sqlite, library.json
 mosaic:   target -> fit (pad/crop/stretch) -> grid cells -> luma patches -> luminance mapping
           -> cost matrix -> global assignment (LSA) -> composition -> manifest JSON/CSV
+animate:  frames.json -> per frame: target -> sticky-cell check -> re-match changed cells only
+          -> incremental composition -> raw RGB piped to FFmpeg (x264 + source audio)
+          -> animation manifest + side-by-side comparison video -> output/index.html
 ```
 
 | Module | Responsibility |
@@ -27,7 +30,9 @@ mosaic:   target -> fit (pad/crop/stretch) -> grid cells -> luma patches -> lumi
 | `matching.py` | Cost model, candidate retrieval, global assignment, reuse/temporal terms (`match-v1`) |
 | `composition.py` | Target framing, grid geometry, compositing, contact sheets |
 | `manifest.py` | Manifest JSON/CSV |
-| `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps |
+| `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps, MP4 encoding, comparison video |
+| `animation.py` | `SequenceMatcher` (sticky cells, uniqueness across kept and re-matched cells, flicker metrics), incremental compositor, `render_animation` |
+| `gallery.py` | Local preview page listing renders |
 | `coverage.py`, `benchmark.py`, `targets.py`, `pipeline.py`, `cli.py` | Inspection, measurement, synthetic targets, orchestration, CLI |
 
 Provider-specific code stays in `ingestion/<provider>.py`. Everything after `prepare` is
@@ -62,8 +67,16 @@ provider-agnostic.
    ground and white as the brightest. Pixel brightness correction is a separate setting, off by
    default (`--lum-correction`, capped at ±0.15).
 7. **Assignment.** By default SciPy `linear_sum_assignment` runs over the whole library, giving
-   optimal unique tiles per frame. An optional top-K pool (`--candidates`) exists for larger
-   libraries. At the current size, a top-40 pool measurably hurt quality; see the PoC report.
+   optimal unique tiles per frame. Before solving, columns are pruned *exactly*: with n cells, a
+   cell's optimal tile is always among its own n cheapest (at most n−1 others are taken, so one
+   of its n cheapest is free and at least as good), so the union of every cell's n cheapest tiles
+   contains an optimum. This is different from the optional top-K pool (`--candidates`), which is
+   a heuristic; a top-40 pool measurably hurt quality (see the PoC report).
+   `--unique-by location` forbids two variants (rotation, zoom or date) of the same ground
+   location in one frame. Locations are base-grid footprints, keyed by the footprint containing
+   each tile's centre. It is solved exactly: each location's cost for a cell is its cheapest
+   variant, the assignment runs over locations, and each chosen location contributes that
+   variant.
 8. **Determinism.** There is no randomness. Ties break by tile index, which is ordered by tile id.
    Tile ids are UUIDv5 of scene, grid cell, footprint, stride and prepare version. Manifests record
    algorithm, feature, tiling and prepare versions, weights, library snapshot hash, target hashes
@@ -71,6 +84,19 @@ provider-agnostic.
 9. **Storage: SQLite (stdlib) for now.** The tables mirror the spec's `imagery_sources` and
    `satellite_tiles` entities. Geometry is WKT (WGS84) plus SVY21 bounds. This is an interim choice;
    see "Open decisions" in the development plan.
+10. **Animation: sticky cells.** A cell keeps its tile until its target's 4×3 layout blocks have
+    moved more than `--sticky` (default 0.08 of the 0..1 luma scale) away from the target the tile
+    was chosen for. Only those cells are re-matched, against tiles (or locations) not held by
+    kept cells, so frames stay unique. Comparing against the anchor rather than the previous
+    frame stops slow drift from accumulating. On Bad Apple!! this matched the layout quality of
+    re-solving every frame, ran 6–9× faster, and almost eliminated tile changes where the target
+    did not change (see the PoC report). `--sticky off` re-solves every frame; the `temporal`
+    weight then damps flicker.
+11. **Video encoding.** Frames are never written to disk: RGB24 frames are piped to FFmpeg
+    (libx264, CRF 18, yuv420p). The source audio is cut to the rendered span. The animation
+    manifest stores a tile table once (provenance per tile) and, per frame, one tile-table index
+    per cell plus metrics, which keeps a full-length manifest around tens of MB.
+
 
 ## Dependencies
 

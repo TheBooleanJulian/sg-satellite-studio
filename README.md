@@ -36,13 +36,18 @@ animation works.
   0,90,180,270` (any angle) turns the footprint. Variants are resampled from the scene along their
   true rotated or scaled footprint and recorded as such.
 - **Photomosaic engine:** luminance and sub-cell layout matching, then an optimal global
-  assignment so no tile repeats within a frame. Reuse and temporal-stability terms are built in.
-  Runs are deterministic.
+  assignment so no tile repeats within a frame (optionally no *place* repeats either, across
+  rotations and zooms). Reuse and temporal-stability terms are built in. Runs are deterministic.
+- **Animated mosaics:** `animate` matches a whole frame sequence and streams it to an MP4 with the
+  source audio, plus a side-by-side comparison video. Sticky cells keep their tile until their
+  target changes, so still areas never flicker and only moving cells are re-matched (about
+  0.4 s per 1080p frame with 24,776 tiles).
 - **Video ingestion:** `fetch-video` (via yt-dlp) and `extract-frames` (FFmpeg) store exact
   timestamps for every processed frame.
 - **Manifests:** JSON and CSV per output, with every cell's tile id, coordinates, planning areas,
   scene, date and licence, plus contact sheets and comparison images.
-- **Inspection:** coverage statistics, a footprint GeoJSON, an atlas image and benchmarks.
+- **Inspection:** coverage statistics, a footprint GeoJSON, an atlas image, benchmarks, and a
+  local preview page (`output/index.html`) of every render.
 
 ## Tech Stack
 
@@ -77,7 +82,16 @@ $PY -m sg_satellite.cli mosaic --input tests/fixtures/targets/silhouette_card.pn
 $PY -m sg_satellite.cli fetch-video --url "https://youtu.be/FtutLA63Cp8" --name bad-apple   # needs yt-dlp
 $PY -m sg_satellite.cli extract-frames --name bad-apple                                    # 6,572 PNGs + frames.json
 $PY -m sg_satellite.cli mosaic --input data/source/animations/bad-apple/frames/frame_001000.png --output output/frame1000.png
+
+# Animated mosaic (rotation library recommended)
+$PY -m sg_satellite.cli build-library --name sg-s2-r4 --rotations 0,90,180,270
+$PY -m sg_satellite.cli animate --name bad-apple --library sg-s2-r4 --start 30 --duration 10 --output output/anim/clip.mp4
+$PY -m sg_satellite.cli animate --name bad-apple --library sg-s2-r4 --output output/anim/full.mp4   # whole video, ~45 min
 ```
+
+**Previews:** every `mosaic` or `animate` run under `output/` refreshes `output/index.html`.
+Open it in a browser to play the videos and browse the stills, contact sheets and manifests.
+Rebuild it with `$PY -m sg_satellite.cli gallery`.
 
 Only fetch and process videos you have the right to use. Fetched media stays in the git-ignored
 `data/` folder.
@@ -95,7 +109,8 @@ in `.env.example`:
 
 Main knobs:
 - `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
-- `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights`, `--duplicates`, `--candidates`, `--lum-correction`
+- `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights`, `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`
+- `animate`: the mosaic options plus `--start`/`--duration` (seconds), `--sticky 0.08|off`, `--no-audio`, `--no-comparison`, `--crf`
 
 ## Project Structure
 
@@ -105,7 +120,9 @@ sg_satellite/            engine + CLI (python -m sg_satellite.cli)
   boundary.py geo.py     Singapore boundary, CRS transforms
   prepare.py library.py  reprojection, tiling (zoom/rotation variants), catalogue build
   features.py matching.py composition.py manifest.py
-  video.py               fetch / probe / frame extraction
+  video.py               fetch / probe / frame extraction / MP4 encoding
+  animation.py           sequence matching (sticky cells) and video render
+  gallery.py             local preview page
   coverage.py benchmark.py targets.py pipeline.py cli.py
 scripts/                 evaluation helpers
 tests/                   unit, integration (synthetic fixtures), opt-in network tests
@@ -117,8 +134,8 @@ data/ output/            local only, git-ignored
 
 - [x] M0 setup · [x] M1 satellite tile library · [x] M2 single-frame mosaic
 - [x] Tile zoom and rotation variants · [x] Video fetch and frame extraction
-- [ ] M3 matching optimisation and short rendered segment (next)
-- [ ] M4 full Bad Apple!! render with audio
+- [x] M3 animation matching: sticky cells, place uniqueness, rendered segments with flicker metrics
+- [x] M4 full Bad Apple!! render with audio (local; renders are not published)
 - [ ] M5 map of each frame's tile locations · [ ] M6 web app · [ ] M7 hardening
 
 Details: [docs/development-plan.md](docs/development-plan.md) and

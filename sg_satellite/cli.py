@@ -32,6 +32,15 @@ def _weights(text: str | None) -> matching.MatchWeights:
     return matching.MatchWeights(**kw)
 
 
+def _refresh_gallery(output: Path) -> None:
+    """Rebuild output/index.html when a render lands under ./output."""
+    from .gallery import write_gallery
+
+    root = Path("output").resolve()
+    if root in output.resolve().parents:
+        log.info("previews: %s", write_gallery(root))
+
+
 # -- commands ----------------------------------------------------------------------------
 def cmd_doctor(args) -> int:
     ok = True
@@ -167,6 +176,7 @@ def cmd_mosaic(args) -> int:
         weights=_weights(args.weights),
         candidates_per_cell=args.candidates,
         duplicates=args.duplicates,
+        unique_by=args.unique_by,
         luminance_mapping=args.luminance_mapping,
     )
     m = mosaic_image(
@@ -180,6 +190,7 @@ def cmd_mosaic(args) -> int:
         lum_correction=args.lum_correction,
         render_mode=args.render_mode,
     )
+    _refresh_gallery(Path(args.output))
     fr = m["frames"][0]
     _print(
         {
@@ -233,6 +244,59 @@ def cmd_extract_frames(args) -> int:
         src, out, fps=args.fps, start=args.start, duration=args.duration, width=args.width
     )
     _print({k: v for k, v in rec.items() if k != "frames"} | {"output_dir": str(out)})
+    return 0
+
+
+def cmd_animate(args) -> int:
+    from .animation import eval_fraction, render_animation
+    from .library import Library
+    from .video import animations_dir
+
+    frames_dir = (
+        Path(args.frames_dir) if args.frames_dir else animations_dir() / args.name / "frames"
+    )
+    record = json.loads((frames_dir / "frames.json").read_text())
+    fps = eval_fraction(record["output_fps"])
+    first_ts = record["frames"][0]["timestamp_ms"] / 1000 if record["frames"] else 0.0
+    start = max(0, round((args.start - first_ts) * fps))
+    count = round(args.duration * fps) if args.duration else None
+    audio = None
+    if not args.no_audio:
+        audio = Path(args.audio) if args.audio else frames_dir.parent / record["source_file"]
+        if not audio.exists():
+            log.warning("no audio: %s not found", audio)
+            audio = None
+    cfg = matching.MatchConfig(
+        weights=_weights(args.weights),
+        candidates_per_cell=args.candidates,
+        duplicates=args.duplicates,
+        unique_by=args.unique_by,
+    )
+    m = render_animation(
+        Library.load(args.library),
+        frames_dir,
+        Path(args.output),
+        start=start,
+        count=count,
+        grid_cr=parse_pair(args.grid),
+        size=parse_pair(args.size),
+        fit=args.fit,
+        cfg=cfg,
+        sticky=None if args.sticky == "off" else float(args.sticky),
+        render_mode=args.render_mode,
+        audio=audio,
+        comparison=not args.no_comparison,
+        crf=args.crf,
+    )
+    _refresh_gallery(Path(args.output))
+    _print({"output": args.output, "summary": m["summary"]})
+    return 0
+
+
+def cmd_gallery(args) -> int:
+    from .gallery import write_gallery
+
+    print(write_gallery(Path(args.dir).resolve()))
     return 0
 
 
@@ -309,6 +373,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fit", choices=["pad", "crop", "stretch"], default="pad")
     s.add_argument("--duplicates", choices=["forbid", "allow"], default="forbid")
     s.add_argument(
+        "--unique-by",
+        choices=["tile", "location"],
+        default="tile",
+        help="location: one variant (rotation/zoom/date) per place per frame",
+    )
+    s.add_argument(
         "--candidates", type=int, default=None, help="top-K pool per cell (default: whole library)"
     )
     s.add_argument("--luminance-mapping", choices=["library", "none"], default="library")
@@ -342,6 +412,37 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--duration", type=float, help="seconds (default: to the end)")
     s.add_argument("--width", type=int, help="scale to this width, keeping aspect")
     s.set_defaults(func=cmd_extract_frames)
+
+    s = sub.add_parser("animate", help="render an extracted frame sequence to a mosaic video")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--name", help="animation fetched with fetch-video, e.g. bad-apple")
+    g.add_argument("--frames-dir", help="directory written by extract-frames")
+    s.add_argument("--library", default="sg-s2")
+    s.add_argument("--output", required=True, help="output .mp4")
+    s.add_argument("--start", type=float, default=0.0, help="seconds into the source")
+    s.add_argument("--duration", type=float, help="seconds (default: to the end)")
+    s.add_argument("--grid", default="32x32", help="COLSxROWS")
+    s.add_argument("--size", default="1920x1080", help="output WxH px")
+    s.add_argument("--fit", choices=["pad", "crop", "stretch"], default="pad")
+    s.add_argument("--duplicates", choices=["forbid", "allow"], default="forbid")
+    s.add_argument("--unique-by", choices=["tile", "location"], default="tile")
+    s.add_argument("--candidates", type=int, default=None)
+    s.add_argument(
+        "--sticky",
+        default="0.08",
+        help="re-match a cell only when its target changed by more than this (0..1), or 'off'",
+    )
+    s.add_argument("--render-mode", choices=["colour", "grayscale"], default="colour")
+    s.add_argument("--weights", help="e.g. luminance=1,layout=0.75,temporal=0.02")
+    s.add_argument("--audio", help="audio source (default: the extracted video, if present)")
+    s.add_argument("--no-audio", action="store_true")
+    s.add_argument("--no-comparison", action="store_true", help="skip the side-by-side video")
+    s.add_argument("--crf", type=int, default=18, help="x264 quality (lower = better, larger)")
+    s.set_defaults(func=cmd_animate)
+
+    s = sub.add_parser("gallery", help="write <dir>/index.html listing every render (previews)")
+    s.add_argument("--dir", default="output")
+    s.set_defaults(func=cmd_gallery)
 
     s = sub.add_parser("benchmark", help="measure feature/matching/composition performance")
     s.add_argument("--library", default="sg-s2")

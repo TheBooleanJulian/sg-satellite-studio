@@ -15,11 +15,21 @@ Every distance term is in [0, 1]; lower cost is better. Stage A (optional) retri
 per cell (stable sort, so ties break by tile order = tile id). Stage B solves a global
 assignment (SciPy linear_sum_assignment) over the whole library, or over the union of the
 top-K candidates when K is set, so a tile is used at most once per frame by default. There is no randomness, so the same inputs always give the same assignment.
+
+match-v2 adds, without changing default results:
+- exact column pruning before the assignment: with n cells, a cell's optimal tile is always among
+  its n cheapest (otherwise one of those n is free and swapping to it is cheaper), so solving over
+  the union of every cell's n cheapest tiles gives the same optimum, faster;
+- ``unique_by="location"``: at most one tile per ground location per frame, so rotations or zooms
+  of the same place never appear twice. Exact: each location is scored by its cheapest variant;
+- exclusions, used by the animation matcher to re-match only cells whose target changed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -27,7 +37,7 @@ from scipy.optimize import linear_sum_assignment
 
 from . import features as F
 
-ALGORITHM_VERSION = "match-v1"
+ALGORITHM_VERSION = "match-v2"
 
 
 @dataclass(frozen=True)
@@ -51,6 +61,9 @@ class MatchConfig:
     # restricts the global assignment to the union of each cell's top-K tiles (for big libraries).
     candidates_per_cell: int | None = None
     duplicates: str = "forbid"  # "forbid": unique per frame (global assignment); "allow": greedy
+    # "tile": each tile at most once per frame; "location": each ground location at most once
+    # (all zoom/rotation/date variants of one place count as one). See Library.location_groups.
+    unique_by: str = "tile"
     luminance_mapping: str = "library"  # "library": map target 0..1 onto library range; "none"
     mapping_percentiles: tuple[float, float] = (2.0, 98.0)
 
@@ -76,6 +89,22 @@ def map_luminance(patches: np.ndarray, lo: float, hi: float) -> np.ndarray:
     return lo + np.asarray(patches, np.float32) * (hi - lo)
 
 
+def _distance(a: np.ndarray, b: np.ndarray, w: MatchWeights) -> np.ndarray:
+    """Weighted feature distance; ``a`` and ``b`` broadcast against each other (..., F)."""
+    cost = w.luminance * np.abs(a[..., F.SL_MEAN] - b[..., F.SL_MEAN])
+    for wt, sl in ((w.contrast, F.SL_CONTRAST), (w.texture, F.SL_TEXTURE), (w.edges, F.SL_EDGE)):
+        if wt:
+            cost += wt * np.abs(a[..., sl] - b[..., sl])
+    if w.layout:
+        cost += w.layout * np.abs(a[..., F.SL_LAYOUT] - b[..., F.SL_LAYOUT]).mean(axis=-1)
+    if w.histogram:
+        cost += w.histogram * 0.5 * np.abs(a[..., F.SL_HIST] - b[..., F.SL_HIST]).sum(axis=-1)
+    return cost
+
+
+CHUNK = 64
+
+
 def cost_matrix(
     target: np.ndarray,
     tiles: np.ndarray,
@@ -84,42 +113,41 @@ def cost_matrix(
     tile_penalty: np.ndarray | None = None,
     target_rgb: np.ndarray | None = None,
     tile_rgb: np.ndarray | None = None,
+    workers: int | None = None,
 ) -> np.ndarray:
     """(C, F) target features x (T, F) tile features -> (C, T) float64 cost.
 
-    Computed in chunks of cells so the (chunk, T, 12) layout intermediate stays small.
+    Computed in chunks of cells so the (chunk, T, 12) layout intermediate stays small. Chunks run
+    on threads (NumPy releases the GIL); results do not depend on the number of workers.
     """
-    chunk = 128
-    if target.shape[0] > chunk:
-        parts = [
-            cost_matrix(
-                target[i : i + chunk],
-                tiles,
-                w,
-                tile_penalty=tile_penalty,
-                target_rgb=None if target_rgb is None else target_rgb[i : i + chunk],
-                tile_rgb=tile_rgb,
+    a_all, b = target.astype(np.float32), tiles.astype(np.float32)[None, :, :]
+    out = np.empty((a_all.shape[0], b.shape[1]), dtype=np.float64)
+
+    def run(i: int) -> None:
+        a = a_all[i : i + CHUNK, None, :]
+        c = _distance(a, b, w)
+        if w.colour and target_rgb is not None and tile_rgb is not None:
+            c += w.colour * np.abs(target_rgb[i : i + CHUNK, None, :] - tile_rgb[None, :, :]).mean(
+                axis=2
             )
-            for i in range(0, target.shape[0], chunk)
-        ]
-        return np.vstack(parts)
-    a, b = target.astype(np.float32), tiles.astype(np.float32)
-    cost = w.luminance * np.abs(a[:, None, F.SL_MEAN] - b[None, :, F.SL_MEAN])
-    for wt, sl in ((w.contrast, F.SL_CONTRAST), (w.texture, F.SL_TEXTURE), (w.edges, F.SL_EDGE)):
-        if wt:
-            cost += wt * np.abs(a[:, None, sl] - b[None, :, sl])
-    if w.layout:
-        cost += w.layout * np.abs(a[:, None, F.SL_LAYOUT] - b[None, :, F.SL_LAYOUT]).mean(axis=2)
-    if w.histogram:
-        cost += (
-            w.histogram * 0.5 * np.abs(a[:, None, F.SL_HIST] - b[None, :, F.SL_HIST]).sum(axis=2)
-        )
-    if w.colour and target_rgb is not None and tile_rgb is not None:
-        cost += w.colour * np.abs(target_rgb[:, None, :] - tile_rgb[None, :, :]).mean(axis=2)
-    cost = cost.astype(np.float64)
+        out[i : i + CHUNK] = c
+
+    starts = range(0, a_all.shape[0], CHUNK)
+    n = workers or min(8, os.cpu_count() or 1)
+    if n > 1 and len(starts) > 1:
+        with ThreadPoolExecutor(n) as ex:
+            list(ex.map(run, starts))
+    else:
+        for i in starts:
+            run(i)
     if tile_penalty is not None:
-        cost += tile_penalty[None, :]
-    return cost
+        out += tile_penalty[None, :]
+    return out
+
+
+def pair_cost(target: np.ndarray, tiles: np.ndarray, w: MatchWeights) -> np.ndarray:
+    """Feature cost of row i of ``target`` against row i of ``tiles`` (no penalties)."""
+    return _distance(target.astype(np.float32), tiles.astype(np.float32), w).astype(np.float64)
 
 
 def retrieve_candidates(cost: np.ndarray, k: int) -> np.ndarray:
@@ -149,10 +177,7 @@ def assign(
             "use a smaller grid, a larger library, or duplicates='allow'"
         )
     if candidates is None:
-        rows, cols = linear_sum_assignment(cost)
-        out = np.empty(n_cells, dtype=int)
-        out[rows] = cols
-        return out
+        return _lsa(cost)
     union = np.unique(candidates.ravel())
     if union.size < n_cells:  # tiny libraries / tiny k: top up with globally best columns
         in_union = set(union.tolist())
@@ -162,6 +187,66 @@ def assign(
     out = np.empty(n_cells, dtype=int)
     out[rows] = union[cols]
     return out
+
+
+def _lsa(cost: np.ndarray) -> np.ndarray:
+    """Optimal unique assignment, pruned exactly to the union of each row's n cheapest columns."""
+    n_rows, n_cols = cost.shape
+    cols = np.arange(n_cols)
+    if n_cols > 2 * n_rows:
+        cols = np.unique(np.argpartition(cost, n_rows - 1, axis=1)[:, :n_rows])
+    rows, chosen = linear_sum_assignment(cost[:, cols])
+    out = np.empty(n_rows, dtype=int)
+    out[rows] = cols[chosen]
+    return out
+
+
+def group_reduce(cost: np.ndarray, groups: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-group minimum. Returns (C, G) cost and the (C, G) tile index achieving it.
+
+    ``groups`` gives each tile's group id in 0..G-1. Ties pick the lowest tile index.
+    """
+    order = np.argsort(groups, kind="stable")
+    g_sorted = groups[order]
+    starts = np.flatnonzero(np.r_[True, g_sorted[1:] != g_sorted[:-1]])
+    cs = cost[:, order]
+    gmin = np.minimum.reduceat(cs, starts, axis=1)
+    sizes = np.diff(np.r_[starts, len(order)])
+    pos = np.where(cs == np.repeat(gmin, sizes, axis=1), np.arange(len(order)), len(order))
+    first = np.minimum.reduceat(pos, starts, axis=1)
+    return gmin, order[first]
+
+
+def solve(
+    cost: np.ndarray,
+    cfg: MatchConfig,
+    *,
+    groups: np.ndarray | None = None,
+    excluded: np.ndarray | None = None,
+) -> np.ndarray:
+    """Tile index per row of ``cost`` under ``cfg``'s uniqueness policy.
+
+    ``excluded`` (bool per tile) removes tiles, e.g. those held by unchanged cells. With
+    ``unique_by="location"`` pass ``groups`` (Library.location_groups) and exclude whole groups.
+    """
+    allowed = np.arange(cost.shape[1]) if excluded is None else np.flatnonzero(~excluded)
+    sub = cost[:, allowed]
+    if cfg.unique_by == "location" and cfg.duplicates == "forbid":
+        if groups is None:
+            raise ValueError("unique_by='location' needs the library's location groups")
+        g_ids, g_local = np.unique(groups[allowed], return_inverse=True)
+        gcost, gbest = group_reduce(sub, g_local)
+        cand = None
+        if cfg.candidates_per_cell:
+            cand = retrieve_candidates(gcost, cfg.candidates_per_cell)
+        chosen_group = assign(gcost, cand, "forbid")
+        return allowed[gbest[np.arange(len(chosen_group)), chosen_group]]
+    if cfg.unique_by not in ("tile", "location"):
+        raise ValueError(f"unknown unique_by {cfg.unique_by!r}")
+    cand = None
+    if cfg.candidates_per_cell:
+        cand = retrieve_candidates(sub, cfg.candidates_per_cell)
+    return allowed[assign(sub, cand, cfg.duplicates)]
 
 
 def assign_greedy_unique(cost: np.ndarray) -> np.ndarray:
@@ -199,6 +284,7 @@ def match_frame(
     base_penalty: np.ndarray | None = None,
     usage: np.ndarray | None = None,
     previous: np.ndarray | None = None,
+    groups: np.ndarray | None = None,
 ) -> FrameMatch:
     """Match one frame's cell patches (C, h, w; luma 0..1) against the library."""
     w = cfg.weights
@@ -213,10 +299,7 @@ def match_frame(
     cost = cost_matrix(tf, lib_features, w, tile_penalty=penalty)
     if previous is not None and w.temporal:
         cost[np.arange(cost.shape[0]), previous] -= w.temporal
-    cand = None
-    if cfg.candidates_per_cell:
-        cand = retrieve_candidates(cost, cfg.candidates_per_cell)
-    idx = assign(cost, cand, cfg.duplicates)
+    idx = solve(cost, cfg, groups=groups)
     chosen = cost[np.arange(len(idx)), idx]
     metrics = frame_metrics(tf, lib_features[idx], chosen)
     return FrameMatch(idx, chosen, tf, metrics)

@@ -111,3 +111,61 @@ def test_match_frame_is_deterministic():
     b = M.match_frame(patches, lib, M.MatchConfig())
     assert a.assignment_hash(ids) == b.assignment_hash(ids)
     assert np.array_equal(a.cost, b.cost)
+
+
+# -- match-v2: exact pruning, location uniqueness, exclusions ------------------------------
+def test_pruned_assignment_equals_full_assignment():
+    from scipy.optimize import linear_sum_assignment
+
+    rng = np.random.default_rng(3)
+    for _ in range(5):
+        cost = rng.random((12, 400))
+        cost[:, :30] *= 0.2  # crowd the cheap tiles so the rows compete for them
+        idx = M._lsa(cost)
+        rows, cols = linear_sum_assignment(cost)
+        assert len(set(idx.tolist())) == 12
+        assert cost[np.arange(12), idx].sum() == pytest.approx(cost[rows, cols].sum())
+
+
+def test_group_reduce_takes_cheapest_variant_lowest_index_on_ties():
+    cost = np.array([[5.0, 1.0, 1.0, 3.0], [0.5, 2.0, 9.0, 9.0]])
+    groups = np.array([0, 1, 1, 0])
+    gmin, best = M.group_reduce(cost, groups)
+    assert gmin.tolist() == [[3.0, 1.0], [0.5, 2.0]]
+    assert best.tolist() == [[3, 1], [0, 1]]
+
+
+def test_location_uniqueness_uses_each_place_once():
+    rng = np.random.default_rng(0)
+    cost = rng.random((6, 40))
+    groups = np.repeat(np.arange(10), 4)  # 10 places x 4 rotations
+    cfg = M.MatchConfig(unique_by="location")
+    idx = M.solve(cost, cfg, groups=groups)
+    assert len(set(groups[idx].tolist())) == 6
+    for c, t in enumerate(idx):  # within its place, each cell got the cheapest variant
+        same = np.flatnonzero(groups == groups[t])
+        assert cost[c, t] == cost[c, same].min()
+    by_tile = M.solve(cost, M.MatchConfig())
+    assert cost[np.arange(6), by_tile].sum() <= cost[np.arange(6), idx].sum()
+
+
+def test_location_uniqueness_needs_groups():
+    with pytest.raises(ValueError, match="location groups"):
+        M.solve(np.zeros((2, 4)), M.MatchConfig(unique_by="location"))
+
+
+def test_excluded_tiles_are_never_chosen():
+    cost = np.array([[0.0, 1.0, 2.0], [0.0, 1.0, 2.0]])
+    excluded = np.array([True, False, False])
+    assert sorted(M.solve(cost, M.MatchConfig(), excluded=excluded).tolist()) == [1, 2]
+
+
+def test_threaded_cost_matrix_matches_single_thread():
+    rng = np.random.default_rng(1)
+    a, b = rng.random((300, F.SL_HIST.stop)), rng.random((50, F.SL_HIST.stop))
+    w = M.MatchWeights()
+    np.testing.assert_array_equal(
+        M.cost_matrix(a, b, w, workers=1), M.cost_matrix(a, b, w, workers=4)
+    )
+    pair = M.pair_cost(a[:50], b, w)
+    np.testing.assert_allclose(pair, np.diag(M.cost_matrix(a[:50], b, w)), rtol=1e-6)

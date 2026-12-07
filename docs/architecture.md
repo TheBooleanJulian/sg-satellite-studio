@@ -27,6 +27,7 @@ mosaic:   target -> fit (pad/crop/stretch) -> grid cells -> luma patches -> lumi
 | `matching.py` | Cost model, candidate retrieval, global assignment, reuse/temporal terms (`match-v1`) |
 | `composition.py` | Target framing, grid geometry, compositing, contact sheets |
 | `manifest.py` | Manifest JSON/CSV |
+| `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps |
 | `coverage.py`, `benchmark.py`, `targets.py`, `pipeline.py`, `cli.py` | Inspection, measurement, synthetic targets, orchestration, CLI |
 
 Provider-specific code stays in `ingestion/<provider>.py`. Everything after `prepare` is
@@ -45,21 +46,29 @@ provider-agnostic.
 3. **Footprints are in metres; display size is separate.** The default footprint is 480×270 m
    (48×27 px at 10 m). At 32×32 on a 1920×1080 frame, cells are 60×34 px, so tiles are upscaled
    about 1.25× for display only. GSD stays 10 m in every record.
-4. **Cloud handling.** The Sentinel-2 SCL is a per-pixel mask at 20 m native resolution. It misses
+4. **Zoom and rotation variants (`tile-v2`).** `--zooms` and `--rotations` add variants of each
+   footprint. A zoom of z covers (480/z × 270/z) m; rotation turns the footprint counter-clockwise on
+   the ground. Every variant is sampled from the SVY21 scene along its true footprint: bilinear for
+   RGB, nearest for masks, with quality and coverage measured on the same samples. Output size is
+   always the native pixel count of the footprint at 10 m, so zoomed-in tiles are never upscaled in
+   storage. The base variant (zoom 1, 0°) remains an exact pixel window and keeps its tile id. Each
+   (variant, footprint) independently gets its cleanest acquisition. The catalogue stores `zoom`,
+   `rotation_deg`, the rotated footprint polygon and `metadata.sampling`.
+5. **Cloud handling.** The Sentinel-2 SCL is a per-pixel mask at 20 m native resolution. It misses
    many cloud shadows, so pixels within 300 m of any cloud, shadow or invalid pixel also count as
    invalid. A tile needs at least 95% valid pixels. Rejected tiles are still recorded with a reason.
-5. **Luminance mapping.** Satellite tiles span about 0.14–0.79 luma (2nd–98th percentile). Target luma
+6. **Luminance mapping.** Satellite tiles span about 0.14–0.79 luma (2nd–98th percentile). Target luma
    0..1 is mapped linearly onto that range before matching, so black reads as the darkest real
    ground and white as the brightest. Pixel brightness correction is a separate setting, off by
    default (`--lum-correction`, capped at ±0.15).
-6. **Assignment.** By default SciPy `linear_sum_assignment` runs over the whole library, giving
+7. **Assignment.** By default SciPy `linear_sum_assignment` runs over the whole library, giving
    optimal unique tiles per frame. An optional top-K pool (`--candidates`) exists for larger
    libraries. At the current size, a top-40 pool measurably hurt quality; see the PoC report.
-7. **Determinism.** There is no randomness. Ties break by tile index, which is ordered by tile id.
+8. **Determinism.** There is no randomness. Ties break by tile index, which is ordered by tile id.
    Tile ids are UUIDv5 of scene, grid cell, footprint, stride and prepare version. Manifests record
    algorithm, feature, tiling and prepare versions, weights, library snapshot hash, target hashes
    and an assignment hash.
-8. **Storage: SQLite (stdlib) for now.** The tables mirror the spec's `imagery_sources` and
+9. **Storage: SQLite (stdlib) for now.** The tables mirror the spec's `imagery_sources` and
    `satellite_tiles` entities. Geometry is WKT (WGS84) plus SVY21 bounds. This is an interim choice;
    see "Open decisions" in the development plan.
 
@@ -73,6 +82,10 @@ provider-agnostic.
 | rasterio | GeoTIFF/COG windowed reads over HTTP, reprojection, rasterisation (bundles GDAL in its wheel; no system GDAL needed) |
 | shapely | boundary geometry, intersections, spatial index |
 | pyproj | CRS transforms (EPSG:4326 ↔ EPSG:3414) |
+
+Optional external tool: **yt-dlp**, used only by `fetch-video` to download a URL. It is not in
+`requirements.txt`: install it yourself, or pass a local file to `extract-frames`. FFmpeg and
+ffprobe are required for video.
 
 Dev only: pytest and ruff (lint and format). No type checker is configured yet; that is an open
 decision. GeoPandas, OpenCV and requests are not needed so far.

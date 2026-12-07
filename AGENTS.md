@@ -15,9 +15,11 @@ adds project specifics.
   `FEATURE_VERSION`, `ALGORITHM_VERSION` or `TILING_VERSION` respectively.
 - **Do not commit** imagery, tiles, frames, renders, `data/` or `output/`. Only small, attributed
   report images may go in `docs/poc/`.
-- **Bad Apple!!** is copyrighted. Never download it or commit it; the user supplies it.
+- **Source animations** (for example Bad Apple!!) are third-party copyrighted media. Fetch them
+  only when the user asks (`fetch-video`). They stay in git-ignored `data/`; never commit their
+  frames or renders.
 - **Run before committing:** `python -m pytest` and `ruff check . && ruff format --check .`
 - **Python 3.12**, dependencies pinned in `requirements*.txt`, each justified in `docs/architecture.md`.
 - **Git:** `feature/*` → `dev` → PR → `main`. Conventional Commits.
-- **Working copy:** this repo lives in `C:\Users\Temp\dev\sg-satellite-studio`, outside Google Drive,
-  because Drive file locks break git.
+- **Working copy:** keep the clone outside synced folders such as Google Drive; their file locks
+  break git.

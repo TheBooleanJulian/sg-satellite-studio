@@ -23,6 +23,11 @@ Milestones follow spec section 20.
 - [x] Composition, contact sheet, comparison image, manifest JSON/CSV, reproducibility hashes
 - [x] Benchmarks and visual assessment ([poc-report.md](poc-report.md))
 
+## Added 2026-12-07 (after M2)
+- [x] Tile zoom and rotation variants (`--zooms`, `--rotations`), recorded per tile
+- [x] Video ingestion: `fetch-video` (yt-dlp), `probe`, `extract-frames` (FFmpeg + timestamps).
+      Bad Apple!! fetched locally: 480×360, 30 fps, 6,572 frames.
+
 ## Milestone 3: matching optimisation — next
 - [ ] Short animation segment from a real video (ffmpeg extract → match → compose → encode)
 - [ ] Tune reuse and temporal weights against measured flicker. The temporal and reuse terms
@@ -45,5 +50,5 @@ Full video processing, geographic intelligence (map endpoint), web app, hardenin
 3. **Spec grid default.** 12×7 cells of 160×90 px make 1920×630, not 1920×1080. 16:9 cells only fill
    a 16:9 frame when columns equal rows. Measured default: 32×32 grid, 480×270 m tiles.
 4. **Type checking.** None yet; formatter, linter and type checker are an open fleet-wide decision.
-5. **GitHub repository.** Not created yet. Needs a decision on name and visibility, and a
-   `repos.toml` entry.
+5. **GitHub repository:** created as public `TheBooleanJulian/sg-satellite-studio` on 2026-12-07
+   (AGPLv3 + commercial, tbj-brand tool tier).

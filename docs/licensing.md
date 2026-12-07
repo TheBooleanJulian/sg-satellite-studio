@@ -21,9 +21,10 @@ commercial release.
 
 ## Animations and audio
 
-- Bad Apple!! (the video and the song) is copyrighted. It is **not** downloaded or committed by
-  this project. You provide your own copy and are responsible for having the rights to use and
-  publish it.
+- Bad Apple!! (the video and the song) is copyrighted. `fetch-video` can download it at the user's
+  request; the file, its frames and any renders stay in git-ignored `data/` and are **never**
+  committed. `source.json` records the URL, video id, uploader and checksum. The user is
+  responsible for having the rights to use and publish anything made from it.
 - Source audio is treated as unlicensed for redistribution unless you say otherwise.
 
 ## What is stored where

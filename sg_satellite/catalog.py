@@ -12,7 +12,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS satellite_tiles (
     height_px INTEGER NOT NULL,
     footprint_w_m REAL NOT NULL,
     footprint_h_m REAL NOT NULL,
+    zoom REAL NOT NULL DEFAULT 1,
+    rotation_deg REAL NOT NULL DEFAULT 0,
     source_gsd_m REAL NOT NULL,
     mean_luminance REAL,
     contrast REAL,
@@ -86,6 +88,8 @@ TILE_COLUMNS = [
     "height_px",
     "footprint_w_m",
     "footprint_h_m",
+    "zoom",
+    "rotation_deg",
     "source_gsd_m",
     "mean_luminance",
     "contrast",

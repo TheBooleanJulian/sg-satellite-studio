@@ -28,6 +28,8 @@ def footprints_geojson(library: Library, path: Path, include_rejected: bool = Tr
                 "status",
                 "reject_reason",
                 "source_id",
+                "zoom",
+                "rotation_deg",
                 "mean_luminance",
                 "valid_pixel_ratio",
                 "cloud_score",
@@ -62,9 +64,15 @@ def atlas(library: Library, path: Path, metres_per_px: float = 40.0) -> Path:
     draw = ImageDraw.Draw(img)
     filled = {
         (r["grid_x"], r["grid_y"])
-        for r in con.execute("SELECT grid_x, grid_y FROM satellite_tiles WHERE status='accepted'")
+        for r in con.execute(
+            "SELECT grid_x, grid_y FROM satellite_tiles WHERE status='accepted' "
+            "AND zoom = 1 AND rotation_deg = 0"
+        )
     }
-    for r in con.execute("SELECT * FROM satellite_tiles ORDER BY status, id"):
+    # Only the base variant (zoom 1, rotation 0) is drawn; other variants overlap it.
+    for r in con.execute(
+        "SELECT * FROM satellite_tiles WHERE zoom = 1 AND rotation_deg = 0 ORDER BY status, id"
+    ):
         t = catalog.tile_dict(r)
         if t["status"] != "accepted" and (t["grid_x"], t["grid_y"]) in filled:
             continue  # another acquisition already fills this footprint

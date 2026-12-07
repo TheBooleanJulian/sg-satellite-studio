@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -127,6 +128,8 @@ def cmd_build_library(args) -> int:
         cloud_buffer_m=args.cloud_buffer,
         coverage_buffer_m=args.coverage_buffer,
         per_location=args.per_location,
+        zooms=tuple(float(v) for v in args.zooms.split(",")),
+        rotations=tuple(float(v) for v in args.rotations.split(",")),
     )
     info = build_library(args.name, dirs, cfg)
     _print(
@@ -199,6 +202,40 @@ def cmd_export_manifest(args) -> int:
     return 0
 
 
+def cmd_fetch_video(args) -> int:
+    from .video import fetch_video
+
+    _print(fetch_video(args.url, args.name, max_height=args.max_height))
+    return 0
+
+
+def cmd_probe(args) -> int:
+    from .video import probe
+
+    _print(probe(Path(args.input)))
+    return 0
+
+
+def _video_input(args) -> Path:
+    from .video import animations_dir
+
+    if args.input:
+        return Path(args.input)
+    return animations_dir() / args.name / "source.mp4"
+
+
+def cmd_extract_frames(args) -> int:
+    from .video import animations_dir, extract_frames
+
+    src = _video_input(args)
+    out = Path(args.output_dir) if args.output_dir else animations_dir() / args.name / "frames"
+    rec = extract_frames(
+        src, out, fps=args.fps, start=args.start, duration=args.duration, width=args.width
+    )
+    _print({k: v for k, v in rec.items() if k != "frames"} | {"output_dir": str(out)})
+    return 0
+
+
 def cmd_benchmark(args) -> int:
     from .benchmark import run_benchmark
 
@@ -246,6 +283,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cloud-buffer", type=float, default=300.0, help="metres")
     s.add_argument("--coverage-buffer", type=float, default=0.0, help="metres")
     s.add_argument("--per-location", choices=["best", "all"], default="best")
+    s.add_argument(
+        "--zooms",
+        default="1",
+        help="comma list; >1 zooms in (smaller footprint), <1 zooms out, e.g. 0.5,1,2",
+    )
+    s.add_argument(
+        "--rotations",
+        default="0",
+        help="comma list of footprint rotations in degrees, e.g. 0,90,180,270",
+    )
     s.set_defaults(func=cmd_build_library)
 
     s = sub.add_parser("coverage", help="inspect library coverage (stats, GeoJSON, atlas)")
@@ -275,6 +322,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--output", required=True)
     s.set_defaults(func=cmd_export_manifest)
 
+    s = sub.add_parser("fetch-video", help="download a video URL with yt-dlp (optional tool)")
+    s.add_argument("--url", required=True)
+    s.add_argument("--name", required=True, help="animation name, e.g. bad-apple")
+    s.add_argument("--max-height", type=int, default=720)
+    s.set_defaults(func=cmd_fetch_video)
+
+    s = sub.add_parser("probe", help="ffprobe summary of a video")
+    s.add_argument("--input", required=True)
+    s.set_defaults(func=cmd_probe)
+
+    s = sub.add_parser("extract-frames", help="decode frames with ffmpeg + timestamps")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--input", help="local video file")
+    g.add_argument("--name", help="animation fetched with fetch-video")
+    s.add_argument("--output-dir", help="default: data/source/animations/<name>/frames")
+    s.add_argument("--fps", type=float, help="output frame rate (default: source rate)")
+    s.add_argument("--start", type=float, default=0.0, help="seconds")
+    s.add_argument("--duration", type=float, help="seconds (default: to the end)")
+    s.add_argument("--width", type=int, help="scale to this width, keeping aspect")
+    s.set_defaults(func=cmd_extract_frames)
+
     s = sub.add_parser("benchmark", help="measure feature/matching/composition performance")
     s.add_argument("--library", default="sg-s2")
     s.add_argument("--grid", default="32x32")
@@ -292,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("rasterio").setLevel(logging.WARNING)
     try:
         return args.func(args)
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, subprocess.CalledProcessError) as exc:
         log.error("%s", exc)
         return 2
 

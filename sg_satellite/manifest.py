@@ -32,6 +32,8 @@ CSV_COLUMNS = [
     "scene_identifier",
     "acquisition_date",
     "source_gsd_m",
+    "zoom",
+    "rotation_deg",
     "provider",
     "licence_name",
 ]
@@ -67,6 +69,9 @@ def frame_cells(library, grid, match, frame: int = 0, timestamp_ms: int | None =
                 "scene_identifier": src["scene_identifier"],
                 "acquisition_date": src["acquisition_date"],
                 "source_gsd_m": t["source_gsd_m"],
+                "zoom": t.get("zoom", 1.0),
+                "rotation_deg": t.get("rotation_deg", 0.0),
+                "footprint_m": [t["footprint_w_m"], t["footprint_h_m"]],
                 "provider": src["provider"],
                 "licence_name": src["licence_name"],
             }

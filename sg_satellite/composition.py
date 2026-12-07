@@ -135,7 +135,10 @@ def contact_sheet(
         src = lib.sources[t["source_id"]]
         x, y = (k % cols) * thumb[0], (k // cols) * (thumb[1] + label_h)
         sheet.paste(cache.get(i).resize(thumb, Image.Resampling.LANCZOS), (x, y))
-        draw.text((x + 3, y + thumb[1] + 2), t["id"][:8], fill=(0, 229, 255))
+        variant = ""
+        if t.get("zoom", 1.0) != 1.0 or t.get("rotation_deg", 0.0) != 0.0:
+            variant = f"  z{t['zoom']:g} r{t['rotation_deg']:g}"
+        draw.text((x + 3, y + thumb[1] + 2), t["id"][:8] + variant, fill=(0, 229, 255))
         draw.text(
             (x + 3, y + thumb[1] + 15),
             f"{t['centroid_lat']:.4f},{t['centroid_lon']:.4f} {(src['acquisition_date'] or '')[:10]}",

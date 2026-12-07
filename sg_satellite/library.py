@@ -20,8 +20,9 @@ from pathlib import Path
 import numpy as np
 import rasterio
 import rasterio.features
+import shapely
 from PIL import Image
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, map_coordinates
 
 from . import boundary, catalog, config, features, geo
 from .ingestion.base import VALID_CLASSES, Quality
@@ -29,7 +30,7 @@ from .prepare import PREPARE_VERSION
 
 log = logging.getLogger(__name__)
 
-TILING_VERSION = "tile-v1"
+TILING_VERSION = "tile-v2"
 ID_NAMESPACE = uuid.UUID("5d0a8f3e-6b1c-4f4e-9a57-2b7f0c3e8a11")
 
 
@@ -46,15 +47,27 @@ class TilingConfig:
     per_location: str = "best"  # "best" (one acquisition per footprint) or "all"
     preview_w: int = 160
     preview_h: int = 90
+    # Variants. zoom > 1 zooms in (footprint / zoom: smaller ground area, fewer source pixels);
+    # zoom < 1 zooms out (larger ground area). rotation_deg turns the footprint on the ground
+    # (counter-clockwise); the tile image is that rotated rectangle of real ground.
+    zooms: tuple[float, ...] = (1.0,)
+    rotations: tuple[float, ...] = (0.0,)
 
     @property
     def stride(self) -> tuple[float, float]:
         return (self.stride_w_m or self.tile_w_m, self.stride_h_m or self.tile_h_m)
 
+    def variants(self) -> list[tuple[float, float]]:
+        return [(float(z), float(r) % 360.0) for z in self.zooms for r in self.rotations]
 
-def tile_id(scene_id: str, gx: int, gy: int, cfg: TilingConfig) -> str:
+
+def tile_id(
+    scene_id: str, gx: int, gy: int, cfg: TilingConfig, zoom: float = 1.0, rotation: float = 0.0
+) -> str:
     sw, sh = cfg.stride
     key = f"{scene_id}|{geo.SVY21}|{gx}|{gy}|{cfg.tile_w_m}x{cfg.tile_h_m}|{sw}x{sh}|{PREPARE_VERSION}"
+    if zoom != 1.0 or rotation != 0.0:  # default variant keeps its original id
+        key += f"|z{zoom:g}|r{rotation:g}"
     return str(uuid.uuid5(ID_NAMESPACE, key))
 
 
@@ -64,15 +77,50 @@ def _grid_range(lo: float, hi: float, size: float, stride: float) -> range:
     return range(first, last + 1)
 
 
+def footprint_corners(cx, cy, w, h, rotation_deg) -> list[tuple[float, float]]:
+    """Ground corners (SVY21) of a w x h rectangle centred on (cx, cy), rotated CCW."""
+    t = np.deg2rad(rotation_deg)
+    c, s = np.cos(t), np.sin(t)
+    out = []
+    for lx, ly in ((-w / 2, h / 2), (w / 2, h / 2), (w / 2, -h / 2), (-w / 2, -h / 2)):
+        out.append((float(cx + lx * c - ly * s), float(cy + lx * s + ly * c)))
+    return out
+
+
+def _sample_coords(T, cx, cy, w, h, rotation_deg, pw, ph):
+    """Raster (row, col) of every output pixel centre of a rotated, scaled footprint."""
+    u = (np.arange(pw) + 0.5 - pw / 2) * (w / pw)
+    v = (np.arange(ph) + 0.5 - ph / 2) * (h / ph)
+    lx, ly = np.meshgrid(u, -v)  # image rows go down, ground y goes up
+    t = np.deg2rad(rotation_deg)
+    c, s = np.cos(t), np.sin(t)
+    x = cx + lx * c - ly * s
+    y = cy + lx * s + ly * c
+    col = (x - T.c) / T.a - 0.5
+    row = (T.f - y) / (-T.e) - 0.5
+    return np.array([row, col])
+
+
+def _sample(arr: np.ndarray, coords: np.ndarray, order: int) -> np.ndarray:
+    return map_coordinates(arr, coords, order=order, mode="constant", cval=0, prefilter=False)
+
+
 def scan_scene(scene_dir: Path, coverage_svy21, cfg: TilingConfig) -> tuple[list[dict], dict]:
-    """Cut one prepared scene into candidate tiles with quality statistics (no files written)."""
+    """Cut one prepared scene into candidate tiles with quality statistics (no files written).
+
+    The default variant (zoom 1, rotation 0) is an exact pixel window. Other variants are
+    resampled from the scene along their true ground footprint (bilinear for RGB, nearest for
+    masks); the source GSD is unchanged and the sampling is recorded per tile.
+    """
     prov = json.loads((scene_dir / "provenance.json").read_text())
     gsd = float(prov["source_gsd_m"])
     sw, sh = cfg.stride
     for v in (cfg.tile_w_m, cfg.tile_h_m, sw, sh):
         if abs(v / gsd - round(v / gsd)) > 1e-6:
             raise ValueError(f"tile size/stride {v} m is not a multiple of the {gsd} m GSD")
-    tw, th = round(cfg.tile_w_m / gsd), round(cfg.tile_h_m / gsd)
+    for z in cfg.zooms:
+        if not 0.1 <= z <= 10:
+            raise ValueError(f"zoom {z} outside the supported range 0.1-10")
 
     with rasterio.open(scene_dir / "image.tif") as src:
         if src.crs.to_string() != geo.SVY21:
@@ -88,53 +136,88 @@ def scan_scene(scene_dir: Path, coverage_svy21, cfg: TilingConfig) -> tuple[list
     )
     in_cov = rasterio.features.rasterize(
         [(cov_geom, 1)], out_shape=quality.shape, transform=T, fill=0, dtype="uint8"
-    ).astype(bool)
+    )
     bad = np.isin(quality, [Quality.CLOUD, Quality.SHADOW, Quality.INVALID])
     radius_px = cfg.cloud_buffer_m / gsd
     near_bad = distance_transform_edt(~bad) <= radius_px if radius_px > 0 else bad
     valid = np.isin(quality, VALID_CLASSES) & ~near_bad
+    near_bad_u8, valid_u8 = near_bad.astype(np.uint8), valid.astype(np.uint8)
 
     tiles, skipped_outside = [], 0
-    for gy in _grid_range(bounds.bottom, bounds.top, cfg.tile_h_m, sh):
-        for gx in _grid_range(bounds.left, bounds.right, cfg.tile_w_m, sw):
-            x0, y0 = gx * sw, gy * sh
-            x1, y1 = x0 + cfg.tile_w_m, y0 + cfg.tile_h_m
-            col, row = round((x0 - T.c) / gsd), round((T.f - y1) / gsd)
-            win = np.s_[row : row + th, col : col + tw]
-            coverage_ratio = float(in_cov[win].mean())
-            if coverage_ratio < cfg.min_coverage:
-                skipped_outside += 1
-                continue
-            q = quality[win]
-            n = q.size
-            stats = {
-                "nodata_ratio": float((q == Quality.NODATA).sum() / n),
-                "cloud_score": float((q == Quality.CLOUD).sum() / n),
-                "shadow_score": float((q == Quality.SHADOW).sum() / n),
-                "water_ratio": float((q == Quality.WATER).sum() / n),
-                "near_cloud_ratio": float(near_bad[win].mean()),
-                "valid_pixel_ratio": float(valid[win].mean()),
-                "coverage_ratio": coverage_ratio,
-            }
-            if stats["nodata_ratio"] > 0:
-                reason = "nodata"
-            elif stats["valid_pixel_ratio"] < cfg.min_valid:
-                reason = "cloud_or_invalid"
-            else:
-                reason = None
-            tiles.append(
-                {
-                    "scene_dir": scene_dir,
-                    "prov": prov,
-                    "gx": gx,
-                    "gy": gy,
-                    "bounds_svy21": [x0, y0, x1, y1],
-                    "window": (row, col, th, tw),
-                    "rgb": None if reason else image[:, row : row + th, col : col + tw],
-                    "reject_reason": reason,
-                    **stats,
+    for zoom, rot in cfg.variants():
+        w, h = cfg.tile_w_m / zoom, cfg.tile_h_m / zoom
+        vsw, vsh = sw / zoom, sh / zoom
+        pw, ph = max(4, round(w / gsd)), max(4, round(h / gsd))
+        exact = rot == 0.0 and all(abs(x / gsd - round(x / gsd)) < 1e-6 for x in (w, h, vsw, vsh))
+        for gy in _grid_range(bounds.bottom, bounds.top, h, vsh):
+            for gx in _grid_range(bounds.left, bounds.right, w, vsw):
+                x0, y0 = gx * vsw, gy * vsh
+                cx, cy = x0 + w / 2, y0 + h / 2
+                if exact:
+                    col, row = round((x0 - T.c) / gsd), round((T.f - (y0 + h)) / gsd)
+                    win = np.s_[row : row + ph, col : col + pw]
+                    cov, q, nb, va = in_cov[win], quality[win], near_bad_u8[win], valid_u8[win]
+                    coords = None
+                else:
+                    coords = _sample_coords(T, cx, cy, w, h, rot, pw, ph)
+                    cov = _sample(in_cov, coords, 0)
+                coverage_ratio = float(cov.mean())
+                if coverage_ratio < cfg.min_coverage:
+                    skipped_outside += 1
+                    continue
+                if coords is not None:
+                    q = _sample(quality, coords, 0)
+                    nb = _sample(near_bad_u8, coords, 0)
+                    va = _sample(valid_u8, coords, 0)
+                n = q.size
+                stats = {
+                    "nodata_ratio": float((q == Quality.NODATA).sum() / n),
+                    "cloud_score": float((q == Quality.CLOUD).sum() / n),
+                    "shadow_score": float((q == Quality.SHADOW).sum() / n),
+                    "water_ratio": float((q == Quality.WATER).sum() / n),
+                    "near_cloud_ratio": float(nb.mean()),
+                    "valid_pixel_ratio": float(va.mean()),
+                    "coverage_ratio": coverage_ratio,
                 }
-            )
+                if stats["nodata_ratio"] > 0:
+                    reason = "nodata"
+                elif stats["valid_pixel_ratio"] < cfg.min_valid:
+                    reason = "cloud_or_invalid"
+                else:
+                    reason = None
+                rgb = None
+                if reason is None:
+                    if coords is None:
+                        rgb = image[:, win[0], win[1]]
+                    else:
+                        rgb = np.stack(
+                            [
+                                np.clip(
+                                    np.rint(_sample(image[b].astype(np.float32), coords, 1)), 0, 255
+                                )
+                                for b in range(3)
+                            ]
+                        ).astype(np.uint8)
+                corners = footprint_corners(cx, cy, w, h, rot)
+                xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+                tiles.append(
+                    {
+                        "scene_dir": scene_dir,
+                        "prov": prov,
+                        "gx": gx,
+                        "gy": gy,
+                        "zoom": zoom,
+                        "rotation_deg": rot,
+                        "footprint_m": (w, h),
+                        "corners_svy21": corners,
+                        "bounds_svy21": [min(xs), min(ys), max(xs), max(ys)],
+                        "size_px": (pw, ph),
+                        "sampling": "pixel-window" if exact else "resampled-bilinear",
+                        "rgb": rgb,
+                        "reject_reason": reason,
+                        **stats,
+                    }
+                )
     summary = {
         "scene_identifier": prov["scene_identifier"],
         "candidates": len(tiles),
@@ -191,9 +274,10 @@ def build_library(
         log.info("scanned %s: %s", d.name, summary)
 
     # choose per footprint
-    by_loc: dict[tuple[int, int], list[dict]] = {}
+    # one acquisition per (variant, footprint): zoom/rotation variants are separate tiles
+    by_loc: dict[tuple, list[dict]] = {}
     for t in candidates:
-        by_loc.setdefault((t["gx"], t["gy"]), []).append(t)
+        by_loc.setdefault((t["zoom"], t["rotation_deg"], t["gx"], t["gy"]), []).append(t)
     accepted, rejected = [], []
     for key in sorted(by_loc):
         group = by_loc[key]
@@ -214,11 +298,12 @@ def build_library(
     for t in accepted + rejected:
         is_ok = t["reject_reason"] is None
         sid = t["prov"]["scene_identifier"]
-        tid = tile_id(sid, t["gx"], t["gy"], cfg)
-        x0, y0, x1, y1 = t["bounds_svy21"]
-        fp_svy = geo.bounds_polygon(x0, y0, x1, y1)
+        tid = tile_id(sid, t["gx"], t["gy"], cfg, t["zoom"], t["rotation_deg"])
+        fp_svy = shapely.Polygon(t["corners_svy21"])
         fp_84 = geo.transform_geom(fp_svy, geo.SVY21, geo.WGS84)
-        cx, cy = geo.transform_points([(x0 + x1) / 2], [(y0 + y1) / 2], geo.SVY21, geo.WGS84)
+        c_svy = fp_svy.centroid
+        cx, cy = geo.transform_points([c_svy.x], [c_svy.y], geo.SVY21, geo.WGS84)
+        (fw, fh), (pw, ph) = t["footprint_m"], t["size_px"]
         row = {
             "id": tid,
             "source_id": source_ids[sid],
@@ -227,16 +312,25 @@ def build_library(
             "grid_x": t["gx"],
             "grid_y": t["gy"],
             "bounds_wkt": fp_84.wkt,
-            "bounds_svy21": [x0, y0, x1, y1],
+            "bounds_svy21": t["bounds_svy21"],
             "centroid_lon": float(cx[0]),
             "centroid_lat": float(cy[0]),
-            "width_px": t["window"][3],
-            "height_px": t["window"][2],
-            "footprint_w_m": cfg.tile_w_m,
-            "footprint_h_m": cfg.tile_h_m,
+            "width_px": pw,
+            "height_px": ph,
+            "footprint_w_m": fw,
+            "footprint_h_m": fh,
+            "zoom": t["zoom"],
+            "rotation_deg": t["rotation_deg"],
             "source_gsd_m": float(t["prov"]["source_gsd_m"]),
             "planning_areas": area_index.intersecting(fp_svy),
-            "metadata": {"tiling_version": TILING_VERSION, "window_row_col": t["window"][:2]},
+            "metadata": {
+                "tiling_version": TILING_VERSION,
+                "footprint_corners_svy21": [
+                    [round(x, 3), round(y, 3)] for x, y in t["corners_svy21"]
+                ],
+                "sampling": t["sampling"],
+                "metres_per_px": [fw / pw, fh / ph],
+            },
         }
         for k in ("cloud_score", "shadow_score", "near_cloud_ratio", "water_ratio"):
             row[k] = t[k]

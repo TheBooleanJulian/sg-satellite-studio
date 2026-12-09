@@ -35,6 +35,8 @@ animation works.
 - **Tile zoom and rotation:** `--zooms 0.5,1,2` zooms out or in on the ground; `--rotations
   0,90,180,270` (any angle) turns the footprint. Variants are resampled from the scene along their
   true rotated or scaled footprint and recorded as such.
+- **Looks like Singapore:** light areas are built from housing estates and urban blocks, dark
+  areas from forest, parks and water, and a spread penalty draws places from across the island.
 - **Photomosaic engine:** luminance and sub-cell layout matching, then an optimal global
   assignment so no tile repeats within a frame (optionally no *place* repeats either, across
   rotations and zooms). Reuse and temporal-stability terms are built in. Runs are deterministic.
@@ -109,7 +111,7 @@ in `.env.example`:
 
 Main knobs:
 - `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
-- `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights`, `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`
+- `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights` (e.g. `spread=0`, `water=0`), `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`, `--mapping-percentiles 2,80`, `--spread-radius`, `--spread-same-place`
 - `animate`: the mosaic options plus `--start`/`--duration` (seconds), `--sticky 0.08|off`, `--no-audio`, `--no-comparison`, `--crf`
 
 ## Project Structure

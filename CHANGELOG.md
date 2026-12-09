@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed (match-v3, 2026-12-09)
+- Light target areas now take built-up ground (housing estates, roofs, industrial blocks)
+  instead of reclaimed sand: target white maps to the library's 80th luma percentile (was 98th),
+  the contrast/texture/edge/histogram weights default to 0, and a water term keeps turbid water
+  out of light cells. `--mapping-percentiles 2,98` restores the old look.
+- Spread penalty on by default (`spread=0.002`, radius 1.5 km, same place counts 10×): places
+  are drawn from across Singapore instead of clustering. On a 10 s clip, neighbours within
+  1.5 km fell from about 41 to 11 per tile and same-place repeats roughly halved, for a layout r
+  of 0.950 (was 0.960).
+
 ### Added
 - Tile zoom and rotation variants (`build-library --zooms --rotations`). Each variant is
   resampled from the scene along its true ground footprint, with zoom, rotation and sampling

@@ -41,6 +41,27 @@ def _refresh_gallery(output: Path) -> None:
         log.info("previews: %s", write_gallery(root))
 
 
+def _place_options(args) -> dict:
+    lo, hi = (float(x) for x in args.mapping_percentiles.split(","))
+    return {
+        "mapping_percentiles": (lo, hi),
+        "spread_radius_m": args.spread_radius,
+        "spread_same_place": args.spread_same_place,
+    }
+
+
+def _add_place_args(s) -> None:
+    s.add_argument(
+        "--mapping-percentiles",
+        default="2,80",
+        help="library luma percentiles that target black,white map to (2,98 = brightest sand)",
+    )
+    s.add_argument("--spread-radius", type=float, default=1500.0, help="metres")
+    s.add_argument(
+        "--spread-same-place", type=float, default=10.0, help="same-place repeats count this much"
+    )
+
+
 # -- commands ----------------------------------------------------------------------------
 def cmd_doctor(args) -> int:
     ok = True
@@ -177,6 +198,7 @@ def cmd_mosaic(args) -> int:
         candidates_per_cell=args.candidates,
         duplicates=args.duplicates,
         unique_by=args.unique_by,
+        **_place_options(args),
         luminance_mapping=args.luminance_mapping,
     )
     m = mosaic_image(
@@ -271,6 +293,7 @@ def cmd_animate(args) -> int:
         candidates_per_cell=args.candidates,
         duplicates=args.duplicates,
         unique_by=args.unique_by,
+        **_place_options(args),
     )
     m = render_animation(
         Library.load(args.library),
@@ -384,7 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--luminance-mapping", choices=["library", "none"], default="library")
     s.add_argument("--lum-correction", type=float, default=0.0, help="0..1, conservative")
     s.add_argument("--render-mode", choices=["colour", "grayscale"], default="colour")
-    s.add_argument("--weights", help="e.g. luminance=1,layout=0.75,contrast=0.2")
+    s.add_argument("--weights", help="e.g. luminance=1,layout=0.75,spread=0.002,water=0.3")
+    _add_place_args(s)
     s.set_defaults(func=cmd_mosaic)
 
     s = sub.add_parser("export-manifest", help="convert a manifest JSON to CSV")
@@ -433,7 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="re-match a cell only when its target changed by more than this (0..1), or 'off'",
     )
     s.add_argument("--render-mode", choices=["colour", "grayscale"], default="colour")
-    s.add_argument("--weights", help="e.g. luminance=1,layout=0.75,temporal=0.02")
+    s.add_argument("--weights", help="e.g. spread=0.002,water=0.3,temporal=0.02")
+    _add_place_args(s)
     s.add_argument("--audio", help="audio source (default: the extracted video, if present)")
     s.add_argument("--no-audio", action="store_true")
     s.add_argument("--no-comparison", action="store_true", help="skip the side-by-side video")

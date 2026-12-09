@@ -7,6 +7,7 @@ cost(t, c) = w_luminance * |mean_t - mean_c|
            + w_edges     * |edges_t - edges_c|
            + w_histogram * 0.5 * L1(hist_t, hist_c)
            + w_colour    * mean |rgb_t - rgb_c|              (optional colour mode)
+           + w_water     * brightness_c * water_ratio_t        (no water in light cells)
            + w_cloud     * (1 - valid_pixel_ratio_t)
            + w_reuse     * log1p(prior uses of t)           (multi-frame)
            - w_temporal  * [t was in this cell last frame]  (multi-frame stability)
@@ -23,6 +24,17 @@ match-v2 adds, without changing default results:
 - ``unique_by="location"``: at most one tile per ground location per frame, so rotations or zooms
   of the same place never appear twice. Exact: each location is scored by its cheapest variant;
 - exclusions, used by the animation matcher to re-match only cells whose target changed.
+
+match-v3 (2026-12-09) changes the defaults for flat, two-tone targets such as Bad Apple!!:
+- target white maps to the library's 80th luma percentile (was 98th), so light cells take
+  mid-bright built-up ground (housing estates, roofs) instead of the scarce reclaimed sand;
+- contrast, texture, edge and histogram weights are 0. A flat target cell has no texture, so these
+  terms penalised busy (urban) tiles and favoured smooth sand and forest;
+- the water term keeps water tiles out of light cells (turbid water is as bright as housing);
+- the spread penalty: each candidate tile costs ``w_spread`` per already-chosen tile within
+  ``spread_radius_m`` of it, plus ``w_spread`` per chosen tile of the same place (another
+  rotation, zoom or date). It is not linear, so it is solved by a few rounds of re-assignment
+  against the average crowding of the earlier rounds (deterministic).
 """
 
 from __future__ import annotations
@@ -34,21 +46,27 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
 
 from . import features as F
 
-ALGORITHM_VERSION = "match-v2"
+ALGORITHM_VERSION = "match-v3"
+
+
+SPREAD_DEFAULT = 0.002  # measured on real frames; see docs/poc-report.md section 7
 
 
 @dataclass(frozen=True)
 class MatchWeights:
     luminance: float = 1.0
     layout: float = 0.75
-    contrast: float = 0.2
-    texture: float = 0.05
-    edges: float = 0.05
-    histogram: float = 0.1
+    contrast: float = 0.0
+    texture: float = 0.0
+    edges: float = 0.0
+    histogram: float = 0.0
     colour: float = 0.0
+    water: float = 0.3
+    spread: float = SPREAD_DEFAULT
     cloud: float = 1.0
     reuse: float = 0.0
     temporal: float = 0.0
@@ -65,7 +83,11 @@ class MatchConfig:
     # (all zoom/rotation/date variants of one place count as one). See Library.location_groups.
     unique_by: str = "tile"
     luminance_mapping: str = "library"  # "library": map target 0..1 onto library range; "none"
-    mapping_percentiles: tuple[float, float] = (2.0, 98.0)
+    mapping_percentiles: tuple[float, float] = (2.0, 80.0)
+    spread_radius_m: float = 1500.0
+    spread_rounds: int = 3
+    # a chosen tile of the *same place* (another rotation/zoom/date) counts this many neighbours
+    spread_same_place: float = 10.0
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -73,6 +95,23 @@ class MatchConfig:
         d["feature_version"] = F.FEATURE_VERSION
         d["random_seed"] = None  # the baseline uses no randomness
         return d
+
+
+@dataclass
+class TileContext:
+    """Per-tile facts the place-aware terms need. Built by ``Library.context()``."""
+
+    water: np.ndarray  # (T,) water share 0..1
+    centres: np.ndarray  # (T, 2) footprint centre, SVY21 metres
+    groups: np.ndarray  # (T,) ground-location id (all variants of one place share it)
+    areas: np.ndarray  # (T,) planning-area id (first intersecting area)
+    _tree: cKDTree | None = None
+
+    @property
+    def tree(self) -> cKDTree:
+        if self._tree is None:
+            self._tree = cKDTree(self.centres)
+        return self._tree
 
 
 class InsufficientTilesError(ValueError):
@@ -148,6 +187,102 @@ def cost_matrix(
 def pair_cost(target: np.ndarray, tiles: np.ndarray, w: MatchWeights) -> np.ndarray:
     """Feature cost of row i of ``target`` against row i of ``tiles`` (no penalties)."""
     return _distance(target.astype(np.float32), tiles.astype(np.float32), w).astype(np.float64)
+
+
+def brightness(target: np.ndarray, lum_range: tuple[float, float] | None) -> np.ndarray:
+    """Target cell brightness 0..1 (before luminance mapping) from mapped features."""
+    mean = target[:, F.SL_MEAN].astype(np.float64)
+    if lum_range is None:
+        return np.clip(mean, 0, 1)
+    lo, hi = lum_range
+    return np.clip((mean - lo) / max(hi - lo, 1e-9), 0, 1)
+
+
+def water_cost(bright: np.ndarray, ctx: TileContext | None, w: MatchWeights) -> np.ndarray | None:
+    """(C, T) water-in-light-cell term, or None when off."""
+    if not w.water or ctx is None:
+        return None
+    return w.water * bright[:, None] * ctx.water[None, :]
+
+
+def crowding(
+    chosen: np.ndarray, ctx: TileContext, radius: float, same_place: float = 1.0
+) -> np.ndarray:
+    """Per tile: chosen tiles within ``radius`` plus ``same_place`` x chosen tiles of its place."""
+    if len(chosen) == 0:
+        return np.zeros(len(ctx.groups))
+    near = cKDTree(ctx.centres[chosen]).query_ball_point(ctx.centres, r=radius, return_length=True)
+    same = np.bincount(ctx.groups[chosen], minlength=int(ctx.groups.max()) + 1)[ctx.groups]
+    return near.astype(np.float64) + same_place * same
+
+
+def _self_crowding(
+    own: np.ndarray, ctx: TileContext, radius: float, same_place: float = 1.0
+) -> np.ndarray:
+    """(C, T) each row's own tile's contribution to ``crowding`` (to subtract it)."""
+    out = np.zeros((len(own), len(ctx.groups)))
+    near = ctx.tree.query_ball_point(ctx.centres[own], r=radius)
+    for c, cols in enumerate(near):
+        out[c, cols] += 1.0
+    out += same_place * (ctx.groups[None, :] == ctx.groups[own][:, None])
+    return out
+
+
+def spread_solve(
+    cost: np.ndarray,
+    cfg: MatchConfig,
+    ctx: TileContext | None,
+    *,
+    fixed: np.ndarray | None = None,
+    excluded: np.ndarray | None = None,
+) -> np.ndarray:
+    """``solve`` plus the spread penalty (when ``weights.spread`` > 0 and ``ctx`` is given).
+
+    ``fixed`` are tiles already placed in this frame by cells that are not being solved; they
+    crowd their neighbourhood in every round. Each round re-solves against the average crowding of
+    all earlier rounds (fictitious play), which damps oscillation. The round with the lowest true
+    objective (cost + spread penalty of the actual assignment) is returned, so spreading never
+    does worse on that objective than plain matching. Deterministic.
+    """
+    groups = ctx.groups if ctx is not None else None
+    idx = solve(cost, cfg, groups=groups, excluded=excluded)
+    w, r, sp = cfg.weights.spread, cfg.spread_radius_m, cfg.spread_same_place
+    if not w or ctx is None or cfg.spread_rounds < 1:
+        return idx
+    base = crowding(fixed, ctx, r, sp) if fixed is not None and len(fixed) else 0.0
+    rows = np.arange(cost.shape[0])
+
+    def objective(assignment: np.ndarray) -> float:
+        crowd = crowding(assignment, ctx, r, sp) + base
+        own = 1.0 + sp  # each chosen tile counts itself once as a neighbour and once as its place
+        return float(cost[rows, assignment].sum() + w * (crowd[assignment] - own).sum())
+
+    best, best_j = idx, objective(idx)
+    crowd_sum = np.zeros(cost.shape[1])
+    self_sum = np.zeros_like(cost)
+    for k in range(1, cfg.spread_rounds + 1):
+        crowd_sum += crowding(idx, ctx, r, sp)
+        self_sum += _self_crowding(idx, ctx, r, sp)
+        pen = base + (crowd_sum[None, :] - self_sum) / k
+        idx = solve(cost + w * pen, cfg, groups=groups, excluded=excluded)
+        j = objective(idx)
+        if j < best_j:
+            best, best_j = idx, j
+    return best
+
+
+def spread_metrics(idx: np.ndarray, ctx: TileContext, radius: float) -> dict:
+    """How concentrated a frame's places are. Lower neighbours and repeats = more spread."""
+    groups = ctx.groups[idx]
+    counts = np.bincount(groups)
+    near = cKDTree(ctx.centres[idx]).query_ball_point(
+        ctx.centres[idx], r=radius, return_length=True
+    )
+    return {
+        "repeated_place_cells": int((counts[groups] > 1).sum()),
+        "mean_neighbours_within_radius": float(np.mean(near - 1)),
+        "planning_areas_used": int(len(np.unique(ctx.areas[idx]))),
+    }
 
 
 def retrieve_candidates(cost: np.ndarray, k: int) -> np.ndarray:
@@ -284,14 +419,16 @@ def match_frame(
     base_penalty: np.ndarray | None = None,
     usage: np.ndarray | None = None,
     previous: np.ndarray | None = None,
-    groups: np.ndarray | None = None,
+    ctx: TileContext | None = None,
 ) -> FrameMatch:
     """Match one frame's cell patches (C, h, w; luma 0..1) against the library."""
     w = cfg.weights
     patches = target_patches
+    mapped = None
     if cfg.luminance_mapping == "library":
         lo, hi = lum_range or luminance_range(lib_features, cfg.mapping_percentiles)
         patches = map_luminance(patches, lo, hi)
+        mapped = (lo, hi)
     tf = F.features_from_patches(patches)
     penalty = np.zeros(lib_features.shape[0]) if base_penalty is None else base_penalty.copy()
     if usage is not None and w.reuse:
@@ -299,9 +436,14 @@ def match_frame(
     cost = cost_matrix(tf, lib_features, w, tile_penalty=penalty)
     if previous is not None and w.temporal:
         cost[np.arange(cost.shape[0]), previous] -= w.temporal
-    idx = solve(cost, cfg, groups=groups)
+    wc = water_cost(brightness(tf, mapped), ctx, w)
+    if wc is not None:
+        cost += wc
+    idx = spread_solve(cost, cfg, ctx)
     chosen = cost[np.arange(len(idx)), idx]
     metrics = frame_metrics(tf, lib_features[idx], chosen)
+    if ctx is not None:
+        metrics |= spread_metrics(idx, ctx, cfg.spread_radius_m)
     return FrameMatch(idx, chosen, tf, metrics)
 
 

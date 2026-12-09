@@ -114,7 +114,12 @@ def mosaic_image(
     lum_range = matching.luminance_range(library.features, cfg.mapping_percentiles)
     base_pen = matching.tile_quality_penalty(library.tiles, cfg.weights)
     match = matching.match_frame(
-        patches, library.features, cfg, lum_range=lum_range, base_penalty=base_pen
+        patches,
+        library.features,
+        cfg,
+        lum_range=lum_range,
+        base_penalty=base_pen,
+        ctx=library.context(),
     )
     timings["match_s"] = time.perf_counter() - t0
 

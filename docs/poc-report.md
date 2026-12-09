@@ -196,10 +196,75 @@ correlation is meaningless. By eye: silhouettes, hair and thin props (a scythe, 
 clearly at full speed; black areas are a calm forest texture; the stray changes mostly come from
 sticky anchors catching up after slow drift. Renders are not committed or published (copyright).
 
-## 7. Recommended next steps
+## 7. Urban look, spread penalty and an adaptive layout (2026-12-09)
 
-1. Decide the look: unique tiles (default) or unique places. A soft geographic-spread penalty,
-   between the two, is not built yet.
-2. Optional: 2–4 more clear scenes, mainly to add bright tiles (fewer repeats) and fill the 2% gap.
+Feedback on the full render: it looked like "sand and trees", with little of Singapore's urban
+fabric, and 1,024 small tiles read as a generic mosaic rather than satellite images of places.
+
+### Why it was sand and trees
+An approximate land-cover split (`scripts/landcover.py`: water from the mask, green-dominant as
+vegetation, bright and smooth as bare, else built-up) of the full render: 63% of cell-frames were
+vegetation, 28% built-up, 7% water, 3% bare. The library itself is 45% built-up and 43%
+vegetation. Two causes:
+1. Target white mapped to the brightest 2% of the library, which is reclaimed sand, port and
+   industrial roofs.
+2. The contrast, texture, edge and histogram terms compare a tile with a flat target cell, so
+   they penalised exactly the busy tiles that make a city recognisable.
+
+Five real frames, 32×32, rotation library:
+
+| Variant | layout r | built-up | vegetation | water |
+|---|---|---|---|---|
+| match-v2 defaults | 0.961 | 29% | 62% | 6% |
+| texture terms off | 0.961 | 30% | 61% | 7% |
+| texture off, white → 80th percentile | 0.963 | 31% | 61% | 8% |
+| ... plus water-in-light-cell term (match-v3) | 0.961 | 34% | 62% | 4% |
+
+The class shares move little because black covers about 60% of these frames, but the light areas
+change completely: they go from sand and container yards to red-roofed estates, HDB blocks and
+industrial estates, and the water term removes teal water tiles from them. By eye, it now reads
+as Singapore, with the silhouette as clear as before.
+
+### Spread penalty
+Same five frames, match-v3 terms, spread radius 1.5 km. *Neighbours* is the mean number of other
+chosen tiles within 1.5 km of each chosen tile; *repeats* counts cells whose place appears more
+than once (any rotation); time is for a full re-solve of every cell.
+
+| spread | same-place × | layout r | lum err | repeats | neighbours | planning areas | s/frame |
+|---|---|---|---|---|---|---|---|
+| 0 | – | 0.961 | 0.007 | 947 | 41.4 | 40 | 6 |
+| 0.002 | 1 | 0.937 | 0.011 | 910 | 14.0 | 46 | 19 |
+| 0.005 | 1 | 0.912 | 0.015 | 916 | 12.8 | 48 | 18 |
+| 0.02 | 1 | 0.827 | 0.032 | 955 | 15.1 | 47 | 15 |
+| **0.002** | **10** | **0.924** | 0.013 | 795 | 15.2 | 47 | 16 |
+| 0.002 | 30 | 0.900 | 0.018 | 695 | 15.4 | 47 | 16 |
+
+The default is 0.002 with same-place × 10. Spreading is cheap in quality up to that point; past it
+the shape degrades without spreading further. Repeats cannot go much lower at this grid size:
+about 600 dark cells per frame against too few distinct dark places, so rotations of the same
+forest get reused. In animation it works better, because kept cells already occupy places: on
+the 10 s clip from 0:30 the defaults gave layout r 0.950, neighbours 11, repeats 538 and 49
+planning areas per frame, at 0.73 s per frame.
+
+### Prototype: adaptive layout
+To make tiles read as places, flat regions can use large tiles and only edges small ones. A
+library with zooms 0.25, 0.5 and 1 (1,920 m, 960 m and 480 m wide; 32,582 tiles with 4
+rotations) and a quadtree split (a 240×135 px block becomes one tile if its target luma std is ≤
+0.05, else four 120×68 blocks, else 60×34 cells) gave:
+
+| Frame | Tiles | Area in 1.9 km / 960 m / 480 m tiles | Repeats |
+|---|---|---|---|
+| 2250 | 430 | 50% / 15% / 35% | 183 |
+| 3240 | 205 | 75% / 13% / 12% | 88 |
+| 6500 | 259 | 69% / 14% / 18% | 129 |
+
+By eye, individual places are recognisable: reservoirs, offshore islands, runways, estates and
+industrial grids, and the figure still reads. Some 1.9 km tiles show small clouds that pass the
+95% valid-pixel rule; large tiles would need a stricter rule. Not yet built into the engine or
+the animation (prototype script only; renders are local).
+
+## 8. Recommended next steps
+
+1. Decide the layout: adaptive (prototype above), a uniform coarser grid, or the current 32×32.
+2. Optional: 2–4 more clear scenes, for more distinct places (fewer repeats) and the 2% gap.
 3. Milestone 5: a map of where each frame's tiles come from (the manifest already has it).
-4. Resume support for long renders, if 45 minutes ever becomes a problem.

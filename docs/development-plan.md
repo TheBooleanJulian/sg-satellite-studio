@@ -35,11 +35,11 @@ Milestones follow spec section 20.
 - [x] Flicker metrics per frame (tile changes, target-changed cells, unwarranted changes)
 - [x] Rendered segments from the real video with visual comparisons (PoC report section 6)
 - [x] Speed: about 0.4 s per 1080p frame with the 24,776-tile rotation library
-- [ ] Soft geographic diversity penalty (spread places across Singapore). Only the hard
-      per-location rule exists. It cost noticeable brightness accuracy, so a soft version is
-      the next thing to try if repeats bother you.
-- [ ] Weight tuning: default weights unchanged; only the sticky threshold and uniqueness mode
-      were tuned against measured results.
+- [x] Soft geographic diversity penalty (`spread`, 2026-12-09): neighbours within 1.5 km and
+      same-place repeats cost extra; on by default (PoC report section 7)
+- [x] Weight tuning (2026-12-09, `match-v3`): urban look for light areas, water term, spread
+- [ ] Adaptive layout (big tiles in flat regions, small at edges): prototype stills only,
+      awaiting Julian's choice of layout
 
 ## Milestone 4: full video processing — done locally 2026-12-08
 - [x] Probing, frame extraction, timestamps, letterbox handling (`--fit pad`)

@@ -63,9 +63,11 @@ provider-agnostic.
    many cloud shadows, so pixels within 300 m of any cloud, shadow or invalid pixel also count as
    invalid. A tile needs at least 95% valid pixels. Rejected tiles are still recorded with a reason.
 6. **Luminance mapping.** Satellite tiles span about 0.14–0.79 luma (2nd–98th percentile). Target luma
-   0..1 is mapped linearly onto that range before matching, so black reads as the darkest real
-   ground and white as the brightest. Pixel brightness correction is a separate setting, off by
-   default (`--lum-correction`, capped at ±0.15).
+   0..1 is mapped linearly onto a percentile range of the library before matching. Since
+   `match-v3` the default is the 2nd–80th percentile, so black reads as the darkest real ground
+   and white as bright built-up ground rather than the very brightest sand (decision 10). Pixel
+   brightness correction is a separate setting, off by default (`--lum-correction`, capped at
+   ±0.15).
 7. **Assignment.** By default SciPy `linear_sum_assignment` runs over the whole library, giving
    optimal unique tiles per frame. Before solving, columns are pruned *exactly*: with n cells, a
    cell's optimal tile is always among its own n cheapest (at most n−1 others are taken, so one
@@ -84,7 +86,16 @@ provider-agnostic.
 9. **Storage: SQLite (stdlib) for now.** The tables mirror the spec's `imagery_sources` and
    `satellite_tiles` entities. Geometry is WKT (WGS84) plus SVY21 bounds. This is an interim choice;
    see "Open decisions" in the development plan.
-10. **Animation: sticky cells.** A cell keeps its tile until its target's 4×3 layout blocks have
+10. **Urban look and spread (`match-v3`).** Bad Apple!! is two-tone, so brightness alone decides
+    the ground type. Mapping target white to the brightest 2% picked reclaimed sand and port
+    roofs; mapping it to the 80th percentile picks housing estates and urban blocks. The texture
+    terms are off by default because a flat target cell has no texture, so they penalised busy
+    urban tiles. A water term (`water` × cell brightness × tile water share) keeps turbid water,
+    which is as bright as housing, out of light cells. The spread penalty charges each candidate
+    for chosen tiles within 1.5 km and, 10× as much, for chosen tiles of the same place. It is
+    solved by re-assigning a few rounds against the average crowding so far and keeping the round
+    with the lowest true objective. In animation, kept cells' tiles count as fixed crowding.
+11. **Animation: sticky cells.** A cell keeps its tile until its target's 4×3 layout blocks have
     moved more than `--sticky` (default 0.08 of the 0..1 luma scale) away from the target the tile
     was chosen for. Only those cells are re-matched, against tiles (or locations) not held by
     kept cells, so frames stay unique. Comparing against the anchor rather than the previous
@@ -92,7 +103,7 @@ provider-agnostic.
     re-solving every frame, ran 6–9× faster, and almost eliminated tile changes where the target
     did not change (see the PoC report). `--sticky off` re-solves every frame; the `temporal`
     weight then damps flicker.
-11. **Video encoding.** Frames are never written to disk: RGB24 frames are piped to FFmpeg
+12. **Video encoding.** Frames are never written to disk: RGB24 frames are piped to FFmpeg
     (libx264, CRF 18, yuv420p). The source audio is cut to the rendered span. The animation
     manifest stores a tile table once (provenance per tile) and, per frame, one tile-table index
     per cell plus metrics, which keeps a full-length manifest around tens of MB.

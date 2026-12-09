@@ -152,6 +152,7 @@ def run_benchmark(library_name: str, output: Path, grid_cr=(32, 32), size=(1920,
             base_penalty=pen,
             usage=usage,
             previous=prev,
+            ctx=lib.context(),
         )
         np.add.at(usage, m.tile_idx, 1)
         prev = m.tile_idx

@@ -174,3 +174,59 @@ def test_threaded_cost_matrix_matches_single_thread():
 def test_correlation_is_none_for_a_flat_frame():
     flat = np.full(50, 0.14, dtype=np.float32) + np.float32(1e-8) * np.arange(50)
     assert M._corr(flat, np.linspace(0, 1, 50)) is None
+
+
+# -- match-v3: water term and spread penalty -------------------------------------------------
+def _ctx(centres, groups, water=None):
+    centres = np.asarray(centres, dtype=float)
+    return M.TileContext(
+        water=np.zeros(len(centres)) if water is None else np.asarray(water, dtype=float),
+        centres=centres,
+        groups=np.asarray(groups),
+        areas=np.zeros(len(centres), dtype=int),
+    )
+
+
+def test_crowding_counts_neighbours_and_same_place():
+    ctx = _ctx([[0, 0], [100, 0], [5000, 0], [0, 0]], [0, 1, 2, 0])
+    crowd = M.crowding(np.array([0]), ctx, radius=500, same_place=10)
+    assert crowd.tolist() == [11.0, 1.0, 0.0, 11.0]
+    own = M._self_crowding(np.array([0]), ctx, radius=500, same_place=10)
+    assert (crowd - own[0]).tolist() == [0.0, 0.0, 0.0, 0.0]  # a cell does not crowd itself
+
+
+def test_spread_moves_cells_away_from_a_cluster():
+    # 4 cells, 8 tiles: tiles 0-3 are cheapest but sit in one spot; 4-7 are spread out.
+    centres = [[0, 0], [10, 0], [20, 0], [30, 0], [0, 9000], [9000, 0], [9000, 9000], [-9000, 0]]
+    ctx = _ctx(centres, range(8))
+    cost = np.tile(np.array([0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 0.01]), (4, 1))
+    plain = M.spread_solve(cost, M.MatchConfig(weights=M.MatchWeights(spread=0)), ctx)
+    spread = M.spread_solve(cost, M.MatchConfig(weights=M.MatchWeights(spread=0.01)), ctx)
+    radius = M.MatchConfig().spread_radius_m
+    assert M.spread_metrics(plain, ctx, radius)["mean_neighbours_within_radius"] == 3
+    assert M.spread_metrics(spread, ctx, radius)["mean_neighbours_within_radius"] < 3
+    assert (
+        spread.tolist()
+        == M.spread_solve(  # deterministic
+            cost, M.MatchConfig(weights=M.MatchWeights(spread=0.01)), ctx
+        ).tolist()
+    )
+
+
+def test_fixed_tiles_crowd_their_neighbourhood():
+    ctx = _ctx([[0, 0], [10, 0], [9000, 0]], [0, 1, 2])
+    cost = np.array([[0.0, 0.0, 0.005]])
+    cfg = M.MatchConfig(weights=M.MatchWeights(spread=0.01))
+    excluded = np.array([True, False, False])
+    assert M.spread_solve(cost, cfg, ctx, excluded=excluded).tolist() == [1]
+    held = M.spread_solve(cost, cfg, ctx, fixed=np.array([0]), excluded=excluded)
+    assert held.tolist() == [2]  # tile 1 sits next to the held tile 0
+
+
+def test_water_term_keeps_water_out_of_light_cells():
+    ctx = _ctx([[0, 0], [9000, 0]], [0, 1], water=[1.0, 0.0])
+    w = M.MatchWeights()
+    bright = np.array([1.0, 0.0])
+    wc = M.water_cost(bright, ctx, w)
+    assert wc[0].tolist() == [w.water, 0.0] and wc[1].tolist() == [0.0, 0.0]
+    assert M.water_cost(bright, None, w) is None

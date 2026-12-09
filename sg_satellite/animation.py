@@ -54,7 +54,9 @@ class SequenceMatcher:
             self.lum_range[1] - self.lum_range[0] if cfg.luminance_mapping == "library" else 1.0
         )
         self.base_penalty = matching.tile_quality_penalty(library.tiles, cfg.weights)
-        self.groups = library.location_groups() if cfg.unique_by == "location" else None
+        self.ctx = library.context()
+        self.groups = self.ctx.groups if cfg.unique_by == "location" else None
+        self.mapped = self.lum_range if cfg.luminance_mapping == "library" else None
         self.usage = np.zeros(len(library.ids))
         self.idx: np.ndarray | None = None
         self.anchor: np.ndarray | None = None  # layout features when each cell's tile was chosen
@@ -85,17 +87,20 @@ class SequenceMatcher:
             if w.reuse:
                 penalty = penalty + w.reuse * np.log1p(self.usage)
             sub = matching.cost_matrix(tf[cells], self.lib.features, w, tile_penalty=penalty)
+            wc = matching.water_cost(matching.brightness(tf[cells], self.mapped), self.ctx, w)
+            if wc is not None:
+                sub += wc
             if self.idx is not None and w.temporal:
                 sub[np.arange(cells.size), self.idx[cells]] -= w.temporal
             excluded = None
-            if self.cfg.duplicates == "forbid" and cells.size < n:
-                held = self.idx[~todo]
+            held = self.idx[~todo] if cells.size < n else None
+            if self.cfg.duplicates == "forbid" and held is not None:
                 if self.groups is not None:
                     excluded = np.isin(self.groups, self.groups[held])
                 else:
                     excluded = np.zeros(len(self.lib.ids), dtype=bool)
                     excluded[held] = True
-            chosen = matching.solve(sub, self.cfg, groups=self.groups, excluded=excluded)
+            chosen = matching.spread_solve(sub, self.cfg, self.ctx, fixed=held, excluded=excluded)
             new_idx[cells] = chosen
             cost[cells] = sub[np.arange(cells.size), chosen]
         kept = np.flatnonzero(~todo)
@@ -103,6 +108,9 @@ class SequenceMatcher:
             cost[kept] = (
                 matching.pair_cost(tf[kept], self.lib.features[new_idx[kept]], w)
                 + self.base_penalty[new_idx[kept]]
+                + w.water
+                * matching.brightness(tf[kept], self.mapped)
+                * self.ctx.water[new_idx[kept]]
             )
 
         tile_changed = np.ones(n, dtype=bool) if self.idx is None else new_idx != self.idx
@@ -119,6 +127,7 @@ class SequenceMatcher:
         self.idx, self.prev_layout = new_idx, layout
 
         metrics = matching.frame_metrics(tf, self.lib.features[new_idx], cost)
+        metrics |= matching.spread_metrics(new_idx, self.ctx, self.cfg.spread_radius_m)
         metrics |= {
             "rematched_cells": int(todo.sum()),
             "tile_changes": int(tile_changed.sum()),
@@ -332,6 +341,9 @@ def _summary(frames: list[dict], distinct_tiles: int, totals: dict) -> dict:
         "mean_layout_correlation": mean("layout_correlation"),
         "mean_abs_luminance_error": mean("mean_abs_luminance_error"),
         "mean_rematched_cells": mean("rematched_cells"),
+        "mean_repeated_place_cells": mean("repeated_place_cells"),
+        "mean_neighbours_within_radius": mean("mean_neighbours_within_radius"),
+        "mean_planning_areas_used": mean("planning_areas_used"),
         # flicker: tile changes per frame after the first, and those where the target didn't move
         "mean_tile_changes": round(float(np.mean([f["metrics"]["tile_changes"] for f in rest])), 2),
         "mean_target_changed_cells": round(

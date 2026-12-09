@@ -84,6 +84,7 @@ class GeoConfig:
     seam_rounds: int = 2
     stay_bonus: float = 0.02  # a re-matched cell's previous window gets this cost discount
     sticky: float | None = 0.03  # None re-matches every cell every frame
+    fresh: bool = False  # every frame: new windows everywhere, none near the previous frame's
     gsd: float = 10.0
 
     @property
@@ -195,6 +196,7 @@ class Scene:
     img: np.ndarray  # (3, H, W) uint8, untouched prepared imagery
     transform: object  # affine, SVY21
     layers: dict
+    info: dict = field(default_factory=dict)  # platform, scene cloud cover, attribution
 
 
 def load_scene(scene_id: str, cfg: GeoConfig, coverage_svy21=None) -> Scene:
@@ -227,7 +229,12 @@ def load_scene(scene_id: str, cfg: GeoConfig, coverage_svy21=None) -> Scene:
     )
     prov = json.loads((prep / "provenance.json").read_text())
     date = str(prov.get("acquisition_date", ""))[:10]
-    return Scene(scene_id, date, img, T, classify(img, scl, q, land, cfg))
+    info = {
+        "platform": str(prov.get("platform", "sentinel-2")),
+        "scene_cloud_pct": prov.get("scene_cloud_cover_pct"),
+        "attribution": prov.get("attribution"),
+    }
+    return Scene(scene_id, date, img, T, classify(img, scl, q, land, cfg), info)
 
 
 # -- 3. candidate windows -----------------------------------------------------------------------
@@ -498,9 +505,21 @@ class GeoMatcher:
             wsm = self.sets[cfg.small]
             ts, es, _ = grid_targets(ft, cfg.small, wsm.desc)
         nb = cfg.big * cfg.big
+        # fresh: no carry-over. The previous frame's windows become ghost discs, so no cell can
+        # take a window on (or overlapping) ground shown in the previous frame.
+        fresh = cfg.fresh and bool(self.cells)
+        before = {k: c.cand for k, c in self.cells.items()}
+        ghosts = []
+        if fresh:
+            ghosts = [("P", n) for n in range(len(self.cells))]
+            discs = [self._disc(c) for c in self.cells.values()]
+            for key in list(self.cells):
+                self._release(key)
+            for key, d in zip(ghosts, discs, strict=True):
+                self.occ.add(key, *d)
         # blocks to review: the big target moved, or (split) one of the small cells did
-        dirty = []
-        for b in range(nb):
+        dirty = list(range(nb)) if fresh else []
+        for b in range(nb) if not fresh else ():
             moved = self._changed(self.block_anchor[b], tb[b], cfg.sticky)
             kids_moved = self.split[b] and any(
                 self._changed(self.cells[("S", k)].anchor, ts[k], cfg.sticky) for k in self.kids(b)
@@ -531,7 +550,7 @@ class GeoMatcher:
                     now = bool(gain > edge)
                 self.split[b] = now
                 kids = self.kids(b) if cfg.small else []
-                if first or now != was:  # new or flipped layout: every cell of the block
+                if first or fresh or now != was:  # every cell of the block
                     for key in [("B", b)] + [("S", k) for k in kids]:
                         self._release(key)
                     if now:
@@ -550,7 +569,11 @@ class GeoMatcher:
         self._assign(todo, prev)
         t1 = time.perf_counter()
         seam_moves = self._seams(set(todo), prev)
-        changed = [self.cells[key].box for key in todo if prev.get(key, -1) != self.cells[key].cand]
+        for key in ghosts:
+            self.occ.remove(key)
+        changed = [
+            self.cells[key].box for key in todo if before.get(key, -1) != self.cells[key].cand
+        ]
         cells = [self.cells[k] for k in sorted(self.cells, key=lambda k: self.cells[k].box[::-1])]
         scene_of = [int(self.sets[c.grid].meta[c.cand, 4]) for c in cells]
         metrics = {
@@ -717,9 +740,17 @@ def config_record(cfg: GeoConfig) -> dict:
 
 
 # -- drivers ---------------------------------------------------------------------------------------
-def prepare(scene_ids: list[str], cfg: GeoConfig, size: tuple[int, int]):
+def coverage_svy21():
+    from . import boundary, geo
+
+    areas = boundary.load_planning_areas(boundary.default_path())
+    return geo.transform_geom(boundary.coverage_geometry(areas), geo.WGS84, geo.SVY21)
+
+
+def prepare(scene_ids: list[str], cfg: GeoConfig, size: tuple[int, int], coverage=None):
     t0 = time.perf_counter()
-    scenes = [load_scene(s, cfg) for s in scene_ids]
+    coverage = coverage if coverage is not None else coverage_svy21()
+    scenes = [load_scene(s, cfg, coverage) for s in scene_ids]
     log.info("land cover ready for %d scenes (%.0fs)", len(scenes), time.perf_counter() - t0)
     grids = [g for g in (cfg.big, cfg.small) if g]
     return scenes, {g: build_set(scenes, g, size, cfg) for g in grids}
@@ -748,8 +779,8 @@ def _manifest(scenes, sets, cfg, target: dict, output: dict, frames: list, windo
 
 
 class _WindowTable:
-    def __init__(self, scenes, sets, cfg):
-        self.scenes, self.sets, self.cfg = scenes, sets, cfg
+    def __init__(self, scenes, sets, cfg, namer=None):
+        self.scenes, self.sets, self.cfg, self.namer = scenes, sets, cfg, namer
         self.index: dict = {}
         self.rows: list[dict] = []
 
@@ -757,7 +788,10 @@ class _WindowTable:
         key = (cell.grid, cell.cand, cell.box[2] - cell.box[0], cell.box[3] - cell.box[1])
         if key not in self.index:
             self.index[key] = len(self.rows)
-            self.rows.append(window_row(self.scenes, self.sets, self.cfg, cell))
+            row = window_row(self.scenes, self.sets, self.cfg, cell)
+            if self.namer is not None:
+                row["place"] = self.namer.name(*row["centre_svy21_m"])
+            self.rows.append(row)
         return self.index[key]
 
 
@@ -808,26 +842,43 @@ def render_geomosaic(
     count: int | None = None,
     audio: Path | None = None,
     comparison: bool = True,
+    monitor: bool = True,
     crf: int = 18,
 ) -> dict:
-    """Match and render frames ``start``..``start+count`` to ``output`` (mp4) + manifest + poster."""
+    """Match and render frames ``start``..``start+count`` to ``output`` (mp4) + manifest + poster.
+
+    With ``monitor``, also writes ``<stem>.monitor.mp4``: labelled mosaic plus the data and map
+    panel (see ``monitor.py``), with the same audio.
+    """
     from . import video
     from .animation import _frame_list, eval_fraction
+    from .monitor import FrameInfo, Monitor, PlaceNamer, panel_width
 
     record, frames = _frame_list(frames_dir, start, count)
     fps = record["output_fps"]
     src = Image.open(frames_dir / frames[0]["file"])
     size = output_size(src.size, cfg.height)
-    scenes, sets = prepare(scene_ids, cfg, size)
+    coverage = coverage_svy21()
+    scenes, sets = prepare(scene_ids, cfg, size, coverage)
     matcher = GeoMatcher(scenes, sets, cfg, size)
     comp = GeoCompositor(scenes, sets, cfg, size)
-    table = _WindowTable(scenes, sets, cfg)
+    namer = PlaceNamer()
+    table = _WindowTable(scenes, sets, cfg, namer)
+    mon = Monitor(scenes, sets, cfg, namer, coverage) if monitor else None
+    stem = output.with_suffix("")
     t_start = frames[0]["timestamp_ms"] / 1000
+    t_dur = len(frames) / eval_fraction(fps)
     enc = video.open_encoder(
-        output, size, fps, audio=audio, audio_start_s=t_start,
-        audio_duration_s=len(frames) / eval_fraction(fps), crf=crf,
+        output, size, fps, audio=audio, audio_start_s=t_start, audio_duration_s=t_dur, crf=crf,
     )  # fmt: skip
+    menc = None
+    if mon:
+        menc = video.open_encoder(
+            stem.with_name(stem.name + ".monitor.mp4"), (size[0] + panel_width(size[1]), size[1]), fps,
+            audio=audio, audio_start_s=t_start, audio_duration_s=t_dur, crf=crf,
+        )  # fmt: skip
     out_frames = []
+    prev_boxes: dict = {}
     t_all = time.perf_counter()
     try:
         for k, fr in enumerate(frames):
@@ -835,16 +886,29 @@ def render_geomosaic(
             res = matcher.step(ft)
             img = comp.render(res.cells)
             enc.stdin.write(img.tobytes())
+            metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
+            now_boxes = {c.box: (c.grid, c.cand) for c in res.cells}
+            metrics["carried_over"] = sum(1 for b, w in now_boxes.items() if prev_boxes.get(b) == w)
+            prev_boxes = now_boxes
+            refs = [table.ref(c) for c in res.cells]
+            if mon:
+                fi = FrameInfo(
+                    fr["frame"], len(record["frames"]), fr["timestamp_ms"], ft.canvas, ft.mask,
+                    comp.urban, res.cells, metrics, len(table.rows),
+                )  # fmt: skip
+                mimg = mon.compose(img, fi)
+                menc.stdin.write(mimg.tobytes())
             if k == len(frames) // 2:
                 Image.fromarray(img).save(output.with_suffix(".poster.jpg"), quality=88)
-            metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
+                if mon:
+                    mimg.save(stem.with_name(stem.name + ".monitor.jpg"), quality=90)
             out_frames.append(
                 {
                     "frame": fr["frame"],
                     "timestamp_ms": fr["timestamp_ms"],
                     "source_frame_sha256": fr["sha256"],
                     "colours": [list(c) for c in ft.colours],
-                    "cells": [[*c.box, table.ref(c)] for c in res.cells],
+                    "cells": [[*c.box, r] for c, r in zip(res.cells, refs, strict=True)],
                     "metrics": metrics,
                 }
             )
@@ -852,6 +916,8 @@ def render_geomosaic(
                 log.info("frame %d/%d (src %d): %s", k + 1, len(frames), fr["frame"], metrics)
     finally:
         video.close_encoder(enc)
+        if menc:
+            video.close_encoder(menc)
     summary = {
         "frames": len(out_frames),
         "distinct_windows": len(table.rows),
@@ -865,6 +931,7 @@ def render_geomosaic(
         "rematched_cells",
         "window_changes",
         "match_s",
+        "carried_over",
     ):
         summary[f"mean_{key}"] = round(float(np.mean([f["metrics"][key] for f in out_frames])), 4)
     m = _manifest(
@@ -880,7 +947,6 @@ def render_geomosaic(
         table.rows,
     )  # fmt: skip
     m["summary"] = summary
-    stem = output.with_suffix("")
     stem.with_name(stem.name + ".manifest.json").write_text(json.dumps(m, separators=(",", ":")))
     if comparison:
         half = (2 * round(540 * size[0] / size[1] / 2), 540)

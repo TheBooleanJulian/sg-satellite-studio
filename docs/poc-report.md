@@ -324,9 +324,27 @@ continuous land cover and shared dates.
 https://sg-satellite-studio.thebooleanjulian.dev (static assets on a Cloudflare Worker; the
 Worker only answers byte-range requests for video).
 
+### Monitor and no carry-over (2026-12-10)
+Review asked that no two consecutive frames share a tile, for place-name labels, and for
+data and map monitors like other "every frame is a real place" videos. Same 10 s clip, with
+every window new each frame and none on the previous frame's ground:
+
+| Metric | Sticky cells | No carry-over |
+|---|---|---|
+| Pixel agreement | 0.899 | 0.867 |
+| White IoU | 0.860 | 0.818 |
+| Windows carried over per frame | ~80 | 0 |
+| Distinct windows in the clip | 5,711 | 9,312 |
+| Time per frame (monitor included) | 1.9 s | 11.8 s |
+
+The silhouette still reads clearly; fit drops a little because each frame's best windows are
+blocked in the next. The monitor video is 1920×1080 with audio. The web encode needs about
+6 MiB/s, so it is published in 20 MiB parts played through MediaSource.
+
 ## 9. Recommended next steps
 
-1. Full-length geomosaic render (about 3.2 h at the clip's pace) and a decision on publishing it.
+1. Full-length render (about 21 h at the no-carry-over pace, 3.5 h with sticky cells); a
+   full-length web version would need R2 (several GB) rather than static assets.
 2. Seams: colour-match is off the table (no tone change), so prefer same-date neighbours more
    strongly or add more clear scenes so same-date windows exist for more shapes.
 3. Extend the puff detector to urban surroundings for small windows.

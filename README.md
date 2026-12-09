@@ -42,12 +42,16 @@ real Singapore edges: black becomes forest, white becomes built-up land, and eac
 - **Tile zoom and rotation:** `--zooms 0.5,1,2` zooms out or in on the ground; `--rotations
   0,90,180,270` (any angle) turns the footprint. Variants are resampled from the scene along their
   true rotated or scaled footprint and recorded as such.
+- **Monitor video:** each window is labelled with its planning area, beside a data and map
+  panel: frame, match, original vs land cover, a map of where the frame comes from, and the
+  featured window's place, coordinates, date, view width, rotation, source and cloud.
 - **Geomosaic (land-cover matching):** frames are reduced to white share, mask and edges; the
   Sentinel-2 scene classification gives urban, vegetation, water and bare land; about 800,000
   candidate windows (positions × 16 rotations × 4 zoom-outs × scenes) are scored on how well
   their land cover traces the silhouette. An adaptive 8×8 → 16×16 layout, no ground overlap
-  between windows, a seam pass for continuous land cover and dates, sticky cells, a stricter
-  cloud rule for big windows, and output in the source aspect (4:3, no bars).
+  between windows, a seam pass for continuous land cover and dates, new places every frame (no
+  carry-over; `--carryover` for sticky cells), a stricter cloud rule for big windows, and
+  output in the source aspect (4:3, no bars).
 - **Looks like Singapore:** light areas are built from housing estates and urban blocks, dark
   areas from forest, parks and water, and a spread penalty draws places from across the island.
 - **Photomosaic engine:** luminance and sub-cell layout matching, then an optimal global
@@ -116,8 +120,8 @@ Only fetch and process videos you have the right to use. Fetched media stays in 
 `data/` folder.
 
 **Showcase site:** `python scripts/publish_site.py output/geo/clip.mp4 --stills output/geo/stills`
-re-encodes the clip and comparison without audio (under the 25 MiB asset limit) into
-`site/public/media/`; then `cd site && npx wrangler deploy`.
+encodes the monitor and clean videos with audio, cut into parts under the 25 MiB asset limit,
+into `site/public/media/`; then `cd site && npx wrangler deploy`.
 
 ## Configuration
 
@@ -133,7 +137,7 @@ in `.env.example`:
 Main knobs:
 - `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
 - `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights` (e.g. `spread=0`, `water=0`), `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`, `--mapping-percentiles 2,80`, `--spread-radius`, `--spread-same-place`
-- `geomosaic`: `--layout 8a16|8`, `--margin`, `--sticky 0.03|off`, `--seam-weight`, `--date-weight`, `--height`, `--scenes`, `--stills`, plus `--start`/`--duration`, `--no-audio`, `--no-comparison`, `--crf`
+- `geomosaic`: `--layout 8a16|8`, `--margin`, `--carryover` + `--sticky 0.03|off`, `--no-monitor`, `--seam-weight`, `--date-weight`, `--height`, `--scenes`, `--stills`, plus `--start`/`--duration`, `--no-audio`, `--no-comparison`, `--crf`
 - `animate`: the mosaic options plus `--start`/`--duration` (seconds), `--sticky 0.08|off`, `--no-audio`, `--no-comparison`, `--crf`
 
 ## Project Structure
@@ -147,6 +151,8 @@ sg_satellite/            engine + CLI (python -m sg_satellite.cli)
   video.py               fetch / probe / frame extraction / MP4 encoding
   animation.py           sequence matching (sticky cells) and video render
   geomosaic.py           land-cover geomosaic: windows, adaptive layout, seams, render
+  monitor.py             data/map monitor video: place labels, panel, credits
+  assets/fonts/          brand fonts (SIL OFL)
   gallery.py             local preview page
   coverage.py benchmark.py targets.py pipeline.py cli.py
 scripts/                 evaluation helpers; publish_site.py prepares the showcase media
@@ -162,7 +168,7 @@ data/ output/            local only, git-ignored
 - [x] Tile zoom and rotation variants · [x] Video fetch and frame extraction
 - [x] M3 animation matching: sticky cells, place uniqueness, rendered segments with flicker metrics
 - [x] M4 full Bad Apple!! render with audio (local)
-- [x] Geomosaic engine (land cover, adaptive layout) and a live showcase of a 10 s clip, without audio
+- [x] Geomosaic engine (land cover, adaptive layout), monitor video, and a live showcase of a 10 s clip
 - [ ] M5 map of each frame's tile locations · [ ] M6 web app · [ ] M7 hardening
 
 Details: [docs/development-plan.md](docs/development-plan.md) and
@@ -181,7 +187,9 @@ Output built from the Sentinel-2 library must carry *"Contains modified Copernic
 [year(s)]"*; each manifest's `attribution` field lists the exact years. The coverage boundary
 contains information from URA's Master Plan 2019 Planning Area Boundary (No Sea), accessed from
 data.gov.sg under the Singapore Open Data Licence v1.0. Bad Apple!! is not included in this
-repository; its rights belong to their holders.
+repository; its rights belong to their holders ("Bad Apple!!" feat. nomico, Alstroemeria
+Records, from ZUN's Touhou Project theme; shadow-art PV by Anira). Fonts: Chakra Petch, IBM
+Plex Sans and JetBrains Mono, SIL Open Font License 1.1 (licences in `sg_satellite/assets/fonts/`).
 
 <!-- tbj:license:start · managed by tbj-brand — edits inside are overwritten -->
 ## License

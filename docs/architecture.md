@@ -35,6 +35,7 @@ geomosaic: frame -> white share / mask / edges (source aspect) -> adaptive 8x8 /
 | `manifest.py` | Manifest JSON/CSV |
 | `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps, MP4 encoding, comparison video |
 | `animation.py` | `SequenceMatcher` (sticky cells, uniqueness across kept and re-matched cells, flicker metrics), incremental compositor, `render_animation` |
+| `monitor.py` | Data and map monitor: place names, tile labels, panel (match, map, featured window, credits) |
 | `geomosaic.py` | Land-cover geomosaic (`geo-v1`): frame extraction, SCL land cover, cloud puffs, candidate window sets, adaptive layout, assignment, seams, sticky cells, render, manifest |
 | `gallery.py` | Local preview page listing renders |
 | `coverage.py`, `benchmark.py`, `targets.py`, `pipeline.py`, `cli.py` | Inspection, measurement, synthetic targets, orchestration, CLI |
@@ -136,8 +137,23 @@ provider-agnostic.
     "unclassified") kept under a quarter of the big windows and broke dark frames.
 16. **Showcase hosting.** `site/` is a static page served by a Cloudflare Worker with static
     assets at `sg-satellite-studio.thebooleanjulian.dev`. Renders stay out of git, so it is
-    deployed from a local clone with `wrangler deploy` (not Workers Builds). Published video has no
-    audio: the music is not ours to publish.
+    deployed from a local clone with `wrangler deploy` (not Workers Builds). A video with new
+    windows every frame needs about 5–6 MiB/s for clean satellite texture, over the 25 MiB
+    per-asset limit for 10 s. So each video is a fragmented MP4 cut into parts under 20 MiB.
+    The page appends the parts to a MediaSource (ManagedMediaSource on iOS), with no library.
+    A smaller single-file MP4 is the fallback. The Worker runs only for `/media/*` and answers
+    byte-range requests via the Cache API, because static assets reply to `Range` with a full
+    200. R2 would avoid the parts; it was not set up (a new resource needs Julian's go-ahead).
+17. **No carry-over.** By default a geomosaic video shows new places every frame. Before
+    matching, the previous frame's windows become ghost discs in the ground-occupancy index, so
+    no cell can take a window that overlaps ground shown in the previous frame; then every cell
+    is re-matched. This costs about 9 s per frame (every row of the cost matrix, every frame)
+    instead of 1.7 s with sticky cells, and the silhouette quality stays about the same.
+18. **Monitor.** `monitor.py` draws the labelled mosaic plus a 480 px panel at 1080 px (scaled
+    for other heights) with Pillow and the vendored brand fonts. Place names are URA planning
+    areas: the area containing the window centre, or "Off <nearest area>" at sea. The featured
+    window is the frame's largest, lowest cost first. Labels and panel sit on top of the
+    imagery; window pixels themselves are never changed.
 
 ## Dependencies
 

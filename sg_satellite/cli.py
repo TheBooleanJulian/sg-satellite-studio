@@ -338,6 +338,7 @@ def cmd_geomosaic(args) -> int:
         sticky=None if args.sticky == "off" else float(args.sticky),
         seam_weight=args.seam_weight,
         date_weight=args.date_weight,
+        fresh=not args.carryover,
     )
     if args.stills:
         frames = [int(x) for x in args.stills.split(",")]
@@ -365,6 +366,7 @@ def cmd_geomosaic(args) -> int:
         count=count,
         audio=audio,
         comparison=not args.no_comparison,
+        monitor=not args.no_monitor,
         crf=args.crf,
     )
     _refresh_gallery(Path(args.output))
@@ -535,7 +537,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--height", type=int, default=1080, help="output height; width keeps aspect")
     s.add_argument("--layout", default="8a16", help="'8' uniform, or '8a16' adaptive 8 -> 16")
     s.add_argument("--margin", type=float, default=0.04, help="cost gain needed to split")
-    s.add_argument("--sticky", default="0.03", help="re-match threshold (0..1), or 'off'")
+    s.add_argument(
+        "--carryover",
+        action="store_true",
+        help="let unchanged cells keep their window (sticky); default: new places every frame",
+    )
+    s.add_argument(
+        "--sticky", default="0.03", help="with --carryover: re-match threshold, or 'off'"
+    )
+    s.add_argument("--no-monitor", action="store_true", help="skip the data/map monitor video")
     s.add_argument("--seam-weight", type=float, default=0.1)
     s.add_argument("--date-weight", type=float, default=0.02)
     s.add_argument("--audio", help="audio source (default: the extracted video, if present)")

@@ -171,3 +171,82 @@ def test_cloud_puffs_find_soft_blobs_over_forest_not_paths():
     puffs = G.cloud_puffs(np.clip(img, 0, 255).astype(np.uint8))
     assert puffs[55:66, 55:66].mean() > 0.5
     assert not puffs[140:160].any() and not puffs[115:130, 100:180].any()
+
+
+def test_fresh_mode_never_carries_a_window_or_its_ground_over(world):
+    scenes, sets = world
+    cfg = G.GeoConfig(**{**G.config_record(CFG), "scales": CFG.scales, "fresh": True})
+    m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+    ft = G.extract(_frame(70), SIZE)
+    prev = m.step(ft)
+    for _ in range(3):  # identical frames: every window must still change
+        cur = m.step(ft)
+        assert cur.metrics["window_changes"] == cur.metrics["tiles"]
+        old = [
+            (*sets[c.grid].meta[c.cand, :2], sets[c.grid].radius(c.cand, cfg.gsd))
+            for c in prev.cells
+        ]
+        for c in cur.cells:
+            x, y = sets[c.grid].meta[c.cand, :2]
+            r = sets[c.grid].radius(c.cand, cfg.gsd)
+            assert all((x - a) ** 2 + (y - b) ** 2 >= (r + q) ** 2 - 1e-6 for a, b, q in old)
+        comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+        comp.render(cur.cells)
+        assert G.agreement(comp.urban, ft.mask)["pixel_agreement"] > 0.75  # still draws the edge
+        prev = cur
+
+
+# -- monitor ---------------------------------------------------------------------------------------
+def _areas():
+    """Two synthetic planning areas over the synthetic scene (west and east halves)."""
+    import shapely
+
+    from sg_satellite import geo
+    from sg_satellite.boundary import PlanningArea
+
+    def area(name, x0, x1):
+        g = geo.transform_geom(shapely.box(x0, 0, x1, 5000), geo.SVY21, geo.WGS84)
+        return PlanningArea(name, name[:2], "TEST REGION", g)
+
+    return [area("FOREST WEST", 0, 2500), area("TOWN EAST", 2500, 5000)]
+
+
+def test_place_namer_names_points_and_offshore():
+    from sg_satellite.monitor import PlaceNamer
+
+    namer = PlaceNamer(_areas())
+    assert namer.lookup(1000, 2000) == ("Forest West", "Test Region")
+    assert namer.name(4000, 100) == "Town East"
+    assert namer.name(6000, 2500) == "Off Town East"
+
+
+def test_labels_only_touch_tile_corners():
+    from sg_satellite.monitor import label_tiles
+
+    frame = np.full((120, 160, 3), 40, np.uint8)
+    out = np.asarray(label_tiles(frame, [((0, 0, 160, 120), "Serangoon")]))
+    changed = np.argwhere((out != frame).any(-1))
+    assert len(changed) and changed[:, 0].max() < 20 and changed[:, 1].max() < 80
+
+
+def test_monitor_frame_has_panel_and_featured_window(world):
+    import shapely
+
+    from sg_satellite.monitor import FrameInfo, Monitor, PlaceNamer, panel_width
+
+    scenes, sets = world
+    for sc in scenes:
+        sc.info.update(platform="sentinel-2x", scene_cloud_pct=1.5)
+    ft = G.extract(_frame(70), SIZE)
+    res = G.GeoMatcher(scenes, sets, CFG, SIZE).step(ft)
+    comp = G.GeoCompositor(scenes, sets, CFG, SIZE)
+    img = comp.render(res.cells)
+    metrics = {**res.metrics, **G.agreement(comp.urban, ft.mask), "carried_over": 0}
+    mon = Monitor(scenes, sets, CFG, PlaceNamer(_areas()), shapely.box(0, 0, 5000, 5000))
+    fi = FrameInfo(7, 100, 233, ft.canvas, ft.mask, comp.urban, res.cells, metrics, len(res.cells))
+    out = mon.compose(img, fi)
+    assert out.size == (SIZE[0] + panel_width(SIZE[1]), SIZE[1])  # panel scaled to fit
+    feat = mon.featured(res.cells)
+    area = [(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]) for c in res.cells]
+    assert area[feat] == max(area)
+    assert mon.heat.sum() == len(res.cells)  # every window lands on the map

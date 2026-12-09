@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added (monitor and fresh frames, 2026-12-10)
+- No carry-over (`fresh`, default for `geomosaic` videos): every frame takes new windows
+  everywhere, and none on ground shown in the previous frame (the previous frame's windows block
+  their ground for one frame). `--carryover` brings back sticky cells.
+- Monitor video `<stem>.monitor.mp4` (1920×1080, with audio): the mosaic with each window's
+  place name (URA planning area) as a faint corner label, plus a data and map panel. The panel
+  shows frame and time, original vs land cover with misses, match, a Singapore map of this
+  frame's windows and all places so far, and a featured window (place, coordinates, capture
+  date, view width, rotation, zoom, satellite, scene cloud, local map). It also shows the
+  frame's dates, view sizes, built-up vs white shares, carry-over count and credits.
+- Manifest window rows carry `place`; frames carry `carried_over`.
+- Brand fonts vendored under `sg_satellite/assets/fonts/` (SIL OFL 1.1).
+- Showcase: the monitor and clean videos with audio. Each is cut into parts under the
+  25 MiB asset limit and played through MediaSource (ManagedMediaSource on iOS), with a smaller
+  single-file fallback. Full credits are on the page.
+
 ### Added (geo-v1, 2026-12-09)
 - `geomosaic`: a land-cover engine that draws the animation with real Singapore edges. Black
   becomes vegetation and white becomes built-up land, using whole windows of untouched Sentinel-2
@@ -19,7 +35,7 @@
   - Manifest `sgs-geomosaic-manifest/1`: a window table (scene, date, centre, rotation, scale,
     ground size) and per frame the layout boxes with window indices and metrics.
 - `site/`: static showcase page (Unified UI) for a Cloudflare Worker, filled by
-  `scripts/publish_site.py`, which re-encodes the clip without audio under the asset size limit.
+  `scripts/publish_site.py`.
 
 ### Changed (match-v3, 2026-12-09)
 - Light target areas now take built-up ground (housing estates, roofs, industrial blocks)

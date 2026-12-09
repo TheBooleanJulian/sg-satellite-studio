@@ -730,6 +730,7 @@ def window_row(scenes: list[Scene], sets, cfg: GeoConfig, cell: Cell) -> dict:
         "scale": float(scale),
         "ground_m": [round(gw, 1), round(gh, 1)],
         "grid": cell.grid,
+        "cand": int(cell.cand),  # index in the window set, for --replay
     }
 
 
@@ -776,6 +777,28 @@ def _manifest(scenes, sets, cfg, target: dict, output: dict, frames: list, windo
         "windows": windows,
         "frames": frames,
     }
+
+
+def _load_replay(paths: list[Path], frames_dir: Path, out: dict) -> tuple[int, int]:
+    """Fill ``out`` with frame -> (cells, matcher metrics) from segment manifests; return start, count."""
+    drop = {"pixel_agreement", "white_iou", "carried_over"}  # recomputed on replay
+    for path in paths:
+        m = json.loads(Path(path).read_text())
+        rows = m["windows"]
+        if any("cand" not in r for r in rows):
+            raise ValueError(f"{path} has no window indices; re-render it with this version")
+        for f in m["frames"]:
+            cells = [
+                Cell((x0, y0, x1, y1), rows[r]["grid"], rows[r]["cand"])
+                for x0, y0, x1, y1, r in f["cells"]
+            ]
+            out[f["frame"]] = (cells, {k: v for k, v in f["metrics"].items() if k not in drop})
+    nums = sorted(out)
+    if nums != list(range(nums[0], nums[-1] + 1)):
+        raise ValueError("replay segments leave a gap or overlap")
+    record = json.loads((frames_dir / "frames.json").read_text())
+    index = next(i for i, f in enumerate(record["frames"]) if f["frame"] == nums[0])
+    return index, len(nums)
 
 
 class _WindowTable:
@@ -844,23 +867,31 @@ def render_geomosaic(
     comparison: bool = True,
     monitor: bool = True,
     crf: int = 18,
+    replay: list[Path] | None = None,
 ) -> dict:
     """Match and render frames ``start``..``start+count`` to ``output`` (mp4) + manifest + poster.
 
     With ``monitor``, also writes ``<stem>.monitor.mp4``: labelled mosaic plus the data and map
     panel (see ``monitor.py``), with the same audio.
+
+    With ``replay`` (manifests of consecutive segments, rendered in parallel), the windows are
+    read from them instead of matched, and ``start``/``count`` cover their frames. This joins
+    segments into one video with continuous audio, monitor state and window table.
     """
     from . import video
     from .animation import _frame_list, eval_fraction
     from .monitor import FrameInfo, Monitor, PlaceNamer, panel_width
 
+    saved: dict[int, tuple[list[Cell], dict]] = {}
+    if replay:
+        start, count = _load_replay(replay, frames_dir, saved)
     record, frames = _frame_list(frames_dir, start, count)
     fps = record["output_fps"]
     src = Image.open(frames_dir / frames[0]["file"])
     size = output_size(src.size, cfg.height)
     coverage = coverage_svy21()
     scenes, sets = prepare(scene_ids, cfg, size, coverage)
-    matcher = GeoMatcher(scenes, sets, cfg, size)
+    matcher = None if replay else GeoMatcher(scenes, sets, cfg, size)
     comp = GeoCompositor(scenes, sets, cfg, size)
     namer = PlaceNamer()
     table = _WindowTable(scenes, sets, cfg, namer)
@@ -883,7 +914,11 @@ def render_geomosaic(
     try:
         for k, fr in enumerate(frames):
             ft = extract(Image.open(frames_dir / fr["file"]), size)
-            res = matcher.step(ft)
+            if replay:
+                cells, kept = saved[fr["frame"]]
+                res = StepResult(cells, [], kept)
+            else:
+                res = matcher.step(ft)
             img = comp.render(res.cells, cover=mon is not None)
             enc.stdin.write(img.tobytes())
             metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}

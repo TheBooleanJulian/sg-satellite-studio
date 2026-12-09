@@ -159,6 +159,19 @@ provider-agnostic.
     catchments almost every frame.) It is marked only on the panel map. The land-cover
     thumbnail shows the class colours of the windows (vegetation, built-up, water, bare
     ground). Labels and panel sit on top of the imagery; window pixels are never changed.
+19. **Full length in segments.** Matching costs about 9–12 s a frame, so the 6,572-frame
+    video takes about 21 h in one process. One process uses about 3 cores and 3.8 GB, so
+    segments run in parallel (as many as memory allows) with `--no-monitor --no-audio`,
+    then `--replay seg0.manifest.json,…` joins them: it reads every frame's windows from the
+    manifests (window rows carry `cand`, the index in the window set) instead of matching,
+    and renders one clean video, one monitor video, one manifest and continuous audio. The
+    monitor's places-so-far count and heat map, carry-over and the window table run across
+    the joins. The one cost: the first frame of a segment does not know the previous
+    segment's last frame, so no-carry-over is not enforced at the joins (3 frames).
+20. **Videos over 300 MB in R2.** `wrangler r2 object put` uploads at most 300 MB, and the S3
+    API would need R2 access keys. So a bigger video is uploaded as 256 MiB byte parts plus a
+    `<key>.parts.json` index, and the Worker answers each range by streaming the parts it
+    covers into a `FixedLengthStream`. The page still sees one MP4 with byte ranges.
 
 ## Dependencies
 

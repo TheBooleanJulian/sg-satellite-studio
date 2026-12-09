@@ -259,3 +259,41 @@ def test_monitor_frame_has_panel_and_featured_window(world):
     fi.urban, fi.mask, fi.cover = urban, urban.astype(np.float32), None
     assert mon.featured(fi) == pick
     assert mon.heat.sum() == len(res.cells)  # every window lands on the map
+
+
+def test_replay_rebuilds_cells_from_segment_manifests(world, tmp_path):
+    import json
+
+    import pytest
+
+    scenes, sets = world
+    matcher = G.GeoMatcher(scenes, sets, CFG, SIZE)
+    steps = [matcher.step(G.extract(_frame(x), SIZE)) for x in (60, 70, 80)]
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    (frames_dir / "frames.json").write_text(
+        json.dumps({"frames": [{"frame": n} for n in range(10, 20)]})
+    )
+    paths = []
+    for seg, (first, chunk) in enumerate(((12, steps[:2]), (14, steps[2:]))):
+        table = G._WindowTable(scenes, sets, CFG)
+        frames = [
+            {"frame": first + k, "cells": [[*c.box, table.ref(c)] for c in r.cells],
+             "metrics": {"tiles": len(r.cells), "pixel_agreement": 0.5}}
+            for k, r in enumerate(chunk)
+        ]  # fmt: skip
+        paths.append(tmp_path / f"seg{seg}.json")
+        paths[-1].write_text(json.dumps({"windows": table.rows, "frames": frames}))
+    saved: dict = {}
+    assert G._load_replay(paths, frames_dir, saved) == (2, 3)  # index of frame 12, 3 frames
+    for n, step in zip((12, 13, 14), steps, strict=True):
+        cells, metrics = saved[n]
+        assert [(c.box, c.grid, c.cand) for c in cells] == [
+            (c.box, c.grid, c.cand) for c in step.cells
+        ]
+        assert metrics == {"tiles": len(step.cells)}  # agreement is recomputed on replay
+    late = json.loads(paths[1].read_text())
+    late["frames"][0]["frame"] = 16  # frames 14 and 15 missing
+    paths[1].write_text(json.dumps(late))
+    with pytest.raises(ValueError, match="gap"):
+        G._load_replay(paths, frames_dir, {})

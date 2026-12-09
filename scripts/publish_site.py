@@ -8,6 +8,9 @@ per-file limit of Workers static assets. So each video (the monitor version and 
 mosaic) is encoded once at full quality as a progressive (faststart) MP4 with audio and
 uploaded to the R2 bucket ``sg-satellite-studio-media`` with ``wrangler r2 object put``; the
 Worker serves ``/media/*.mp4`` from R2 with byte ranges, so the page uses a plain <video>.
+A video over wrangler's 300 MB upload limit (a full-length render) is stored as byte parts
+``<name>.mp4.partNNN`` plus an index ``<name>.mp4.parts.json``; the Worker joins the parts
+for each range request, so the page still sees one MP4.
 Posters, stills and summary.json stay static assets. Nothing here is committed:
 site/public/media/ is git-ignored. ``--no-upload`` encodes without uploading.
 """
@@ -24,7 +27,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 SITE_MEDIA = SITE / "public" / "media"
 BUCKET = "sg-satellite-studio-media"
-WRANGLER_MAX = 300 * 1024 * 1024  # `wrangler r2 object put` upload limit
+WRANGLER_MAX = 300 * 1000 * 1000  # `wrangler r2 object put` upload limit
+PART = 256 * 1024 * 1024  # part size for bigger videos; the index records it for the Worker
 
 
 def encode(src: Path, dst: Path, crf: int) -> Path:
@@ -37,16 +41,37 @@ def encode(src: Path, dst: Path, crf: int) -> Path:
     return dst
 
 
-def upload(path: Path, key: str) -> None:
-    if path.stat().st_size > WRANGLER_MAX:
-        raise SystemExit(f"{path} is over wrangler's 300 MB upload limit; raise --crf")
+def wrangler_r2(args: str, check: bool = True) -> None:
     subprocess.run(
-        f'npx --yes wrangler@4 r2 object put "{BUCKET}/{key}" --file="{path.resolve()}" '
-        "--content-type=video/mp4 --remote",
+        f"npx --yes wrangler@4 r2 object {args} --remote",
         shell=True,  # npx is a .cmd on Windows
         cwd=SITE,
-        check=True,
+        check=check,
     )
+
+
+def put(path: Path, key: str, mime: str) -> None:
+    wrangler_r2(f'put "{BUCKET}/{key}" --file="{path.resolve()}" --content-type={mime}')
+
+
+def upload(path: Path, key: str) -> None:
+    """One object, or parts + index when the file is over the upload limit."""
+    size = path.stat().st_size
+    if size <= WRANGLER_MAX:
+        put(path, key, "video/mp4")
+        wrangler_r2(f'delete "{BUCKET}/{key}.parts.json"', check=False)  # a parted older version
+        return
+    count = -(-size // PART)
+    with path.open("rb") as f:
+        for i in range(count):
+            part = path.with_name(f"{path.name}.part{i:03d}")
+            part.write_bytes(f.read(PART))
+            put(part, f"{key}.part{i:03d}", "application/octet-stream")
+            part.unlink()
+    index = path.with_name(f"{path.name}.parts.json")
+    index.write_text(json.dumps({"size": size, "part": PART, "count": count, "type": "video/mp4"}))
+    wrangler_r2(f'delete "{BUCKET}/{key}"', check=False)  # a single-object older version
+    put(index, f"{key}.parts.json", "application/json")  # last: the parts are all in place
 
 
 def publish_video(src: Path, name: str, crf: int, work: Path, send: bool) -> dict:

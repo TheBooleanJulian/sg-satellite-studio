@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added (full length, 2026-12-10)
+- `geomosaic --replay`: join segment manifests (rendered in parallel) into one video with
+  continuous audio, monitor state and window table, without matching again. Window rows carry
+  `cand`, their index in the window set.
+- Videos over wrangler's 300 MB limit are uploaded to R2 as 256 MiB parts plus an index; the
+  Worker joins them per range request.
+
 ### Added (monitor and fresh frames, 2026-12-10)
 - No carry-over (`fresh`, default for `geomosaic` videos): every frame takes new windows
   everywhere, and none on ground shown in the previous frame (the previous frame's windows block

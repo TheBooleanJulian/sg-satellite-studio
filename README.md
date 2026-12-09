@@ -122,7 +122,15 @@ Only fetch and process videos you have the right to use. Fetched media stays in 
 **Showcase site:** `python scripts/publish_site.py output/geo/clip.mp4 --stills output/geo/stills`
 encodes the monitor and clean videos with audio and uploads them to the R2 bucket
 `sg-satellite-studio-media` (needs `wrangler login`), and copies posters, stills and
-`summary.json` into `site/public/media/`; then `cd site && npx wrangler deploy`.
+`summary.json` into `site/public/media/`; then `cd site && npx wrangler deploy`. Videos over
+300 MB go up as parts that the Worker joins.
+
+**Full length in segments:** render consecutive segments in parallel, e.g.
+`sgs geomosaic --name bad-apple --start 0 --duration 55 --no-monitor --no-comparison --no-audio
+--output output/geo/full/seg0.mp4` (and 55, 110, 165 to the end), then join them with
+`sgs geomosaic --name bad-apple --replay seg0.manifest.json,seg1.manifest.json,…
+--output output/geo/full/bad-apple.mp4`, which renders the monitor, audio and one manifest
+without matching again.
 
 ## Configuration
 

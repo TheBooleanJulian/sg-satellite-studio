@@ -368,6 +368,7 @@ def cmd_geomosaic(args) -> int:
         comparison=not args.no_comparison,
         monitor=not args.no_monitor,
         crf=args.crf,
+        replay=[Path(x) for x in args.replay.split(",")] if args.replay else None,
     )
     _refresh_gallery(Path(args.output))
     _print({"output": args.output, "summary": m["summary"]})
@@ -546,6 +547,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--sticky", default="0.03", help="with --carryover: re-match threshold, or 'off'"
     )
     s.add_argument("--no-monitor", action="store_true", help="skip the data/map monitor video")
+    s.add_argument(
+        "--replay",
+        help="comma-separated manifests of consecutive segments: join them without re-matching",
+    )
     s.add_argument("--seam-weight", type=float, default=0.1)
     s.add_argument("--date-weight", type=float, default=0.02)
     s.add_argument("--audio", help="audio source (default: the extracted video, if present)")

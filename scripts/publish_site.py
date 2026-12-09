@@ -41,7 +41,7 @@ def upload(path: Path, key: str) -> None:
     if path.stat().st_size > WRANGLER_MAX:
         raise SystemExit(f"{path} is over wrangler's 300 MB upload limit; raise --crf")
     subprocess.run(
-        f'npx --yes wrangler@4 r2 object put "{BUCKET}/{key}" --file="{path}" '
+        f'npx --yes wrangler@4 r2 object put "{BUCKET}/{key}" --file="{path.resolve()}" '
         "--content-type=video/mp4 --remote",
         shell=True,  # npx is a .cmd on Windows
         cwd=SITE,
@@ -57,7 +57,7 @@ def publish_video(src: Path, name: str, crf: int, work: Path, send: bool) -> dic
     key = f"{name}.mp4"
     if send:
         upload(out, key)
-    print(f"{name}: {out.stat().st_size / 2**20:.1f} MiB (crf {crf})" + (" → R2" if send else ""))
+    print(f"{name}: {out.stat().st_size / 2**20:.1f} MiB (crf {crf})" + (" -> R2" if send else ""))
     return {"file": key, "bytes": out.stat().st_size}
 
 

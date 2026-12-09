@@ -51,8 +51,9 @@ async function fromR2(request, env, key) {
     return new Response(obj.body, { headers });
   }
   const r = obj.range;
-  const start = "suffix" in r ? obj.size - r.suffix : r.offset ?? 0;
-  const end = "suffix" in r ? obj.size - 1 : r.length !== undefined ? start + r.length - 1 : obj.size - 1;
+  const suffix = r.suffix !== undefined;
+  const start = suffix ? obj.size - r.suffix : r.offset ?? 0;
+  const end = suffix ? obj.size - 1 : r.length !== undefined ? start + r.length - 1 : obj.size - 1;
   headers.set("Content-Range", `bytes ${start}-${end}/${obj.size}`);
   headers.set("Content-Length", String(end - start + 1));
   return new Response(obj.body, { status: 206, headers });

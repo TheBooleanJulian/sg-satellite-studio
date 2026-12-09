@@ -1,4 +1,4 @@
-# Proof-of-concept report: Milestones 1–4 (2026-12-07, updated 2026-12-08)
+# Proof-of-concept report: Milestones 1–4 (2026-12-07, updated 2026-12-09)
 
 **Question:** can real Singapore satellite imagery produce a convincing photomosaic?
 **Answer:** yes. At 24×24 to 32×32 cells, single-frame silhouettes are clearly recognisable
@@ -263,8 +263,71 @@ industrial grids, and the figure still reads. Some 1.9 km tiles show small cloud
 95% valid-pixel rule; large tiles would need a stricter rule. Not yet built into the engine or
 the animation (prototype script only; renders are local).
 
-## 8. Recommended next steps
+## 8. Geomosaic: land-cover matching (2026-12-09)
 
-1. Decide the layout: adaptive (prototype above), a uniform coarser grid, or the current 32×32.
-2. Optional: 2–4 more clear scenes, for more distinct places (fewer repeats) and the 2% gap.
-3. Milestone 5: a map of where each frame's tiles come from (the manifest already has it).
+Direction from review: the animation's edges should be real natural and urban edges, with black
+as trees and white as built-up land, in coarse blocks "between 4×4 and 16×16", with no tone
+blending or overlay, and without the letterbox bars a 16:9 canvas put around the 4:3 source.
+
+**Approach.** Matching moved from brightness to land cover (`geomosaic`, engine `geo-v1`). Each
+frame is reduced to a white-share map and an edge map on a canvas in the source aspect
+(1440×1080). Sentinel-2's SCL gives urban, vegetation, water and bare ground per 10 m pixel.
+Candidate windows are every clean position × 16 rotations × 4 zoom-outs (1, 0.85, 0.7, 0.5) of
+4 scenes, each described by smoothed urban and "neither" shares on a point grid. A cell's cost is
+linear in that descriptor, so a frame is a few matrix products against all candidates.
+
+**Grid size** (prototype, one scene, pixel agreement between the urban pixels of the render and
+the frame's white pixels, three frames):
+
+| Grid | 2×2 | 4×4 | 8×8 | 12×12 | 16×16 | 32×32 | 64×64 |
+|---|---|---|---|---|---|---|---|
+| Agreement | 0.67–0.76 | 0.79–0.85 | 0.89–0.92 | 0.90–0.94 | 0.91–0.92 | 0.94–0.96 | 0.88–0.92 |
+
+At 4×4 the figure is lost; from 32×32 up the windows are too small to read as places. The
+adaptive layout splits an 8×8 block into four 16×16 cells only where that clearly fits better.
+
+**Engine results** (4 scenes; 104,160 big and 707,938 small candidate windows after the cloud rules):
+
+| Frame | Windows (big) | Pixel agreement | White IoU | Match time |
+|---|---|---|---|---|
+| 2250 | 169 (29) | 0.925 | 0.817 | 6.6 s |
+| 6500 | 118 (46) | 0.892 | 0.865 | 7.2 s |
+| 3240 | 109 (49) | 0.933 | 0.735 | 5.1 s |
+
+The prototype needed about 60 s per frame; the engine keeps descriptors in float32 and computes
+each cell's costs once.
+
+**Clouds.** The SCL misses small fair-weather clouds, which showed in 1.8 km forest windows. A
+puff detector (soft, bluish-white blobs above the local mean, 3×3 opening, vegetated
+surroundings) finds them at about 1.2 s per scene. Windows 1.5 km or wider must be 50 m from a
+puff. Stricter rules cost too much: adding 500 m from SCL cloud and avoiding SCL "unclassified"
+left 20,486 big windows and dropped frame 3240 to 0.733 agreement. Small urban windows can still
+show a small cloud, because the detector only looks over vegetation.
+
+**10 s clip from 0:30** (300 frames, 1440×1080, sticky 0.03):
+
+| Metric | Value |
+|---|---|
+| Pixel agreement (mean / min) | 0.899 / 0.879 |
+| White IoU (mean) | 0.860 |
+| Windows per frame (big) | 127 (43) |
+| Re-matched cells / window changes per frame | 46 / 41 |
+| Distinct windows in the clip | 5,711 |
+| Match time per frame | 1.7 s (9.4 min for the clip, render included) |
+
+By eye, the figure reads clearly as Bad Apple!! and every block reads as a real place: estates,
+industrial grids, runways, reservoirs and the central forest. Seams between neighbouring forest
+blocks remain visible where dates differ; the seam pass moves about 13 cells per frame toward
+continuous land cover and shared dates.
+
+**Showcase.** The clip and side-by-side comparison are live without audio at
+https://sg-satellite-studio.thebooleanjulian.dev (static assets on a Cloudflare Worker; the
+Worker only answers byte-range requests for video).
+
+## 9. Recommended next steps
+
+1. Full-length geomosaic render (about 3.2 h at the clip's pace) and a decision on publishing it.
+2. Seams: colour-match is off the table (no tone change), so prefer same-date neighbours more
+   strongly or add more clear scenes so same-date windows exist for more shapes.
+3. Extend the puff detector to urban surroundings for small windows.
+4. Milestone 5: a map of where each frame's windows come from (the manifest already has it).

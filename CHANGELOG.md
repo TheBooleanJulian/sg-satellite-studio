@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added (geo-v1, 2026-12-09)
+- `geomosaic`: a land-cover engine that draws the animation with real Singapore edges. Black
+  becomes vegetation and white becomes built-up land, using whole windows of untouched Sentinel-2
+  imagery whose own land-cover boundary follows the silhouette (no tone change, no overlay).
+  - Frame extraction step: white-share map, mask, edge map and dominant colours per frame.
+  - Land cover from the Sentinel-2 SCL (urban, vegetation, water, bare sand).
+  - Candidate windows over every clean position, 16 rotations and 4 zoom-outs of every scene,
+    cached under `data/processed/geomosaic/`.
+  - Adaptive layout: an 8×8 grid whose blocks split into 16×16 cells only where that fits the
+    edge clearly better, with hysteresis over time.
+  - Windows never overlap on the ground; a seam pass prefers neighbours' dates and continuing
+    land cover; sticky cells keep a window until its part of the frame changes.
+  - Big windows use a stricter cloud rule, including a detector for small puffs the SCL misses.
+  - Output keeps the source aspect (1440×1080 for Bad Apple!!): no letterbox bars.
+  - Manifest `sgs-geomosaic-manifest/1`: a window table (scene, date, centre, rotation, scale,
+    ground size) and per frame the layout boxes with window indices and metrics.
+- `site/`: static showcase page (Unified UI) for a Cloudflare Worker, filled by
+  `scripts/publish_site.py`, which re-encodes the clip without audio under the asset size limit.
+
 ### Changed (match-v3, 2026-12-09)
 - Light target areas now take built-up ground (housing estates, roofs, industrial blocks)
   instead of reclaimed sand: target white maps to the library's 80th luma percentile (was 98th),

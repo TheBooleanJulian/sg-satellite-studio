@@ -1,0 +1,892 @@
+"""Land-cover geomosaic (geo-v1): animation silhouettes drawn with real Singapore edges.
+
+The engine matches *geography*, not brightness. Each frame's black areas are filled with
+vegetation and its white areas with built-up land, using whole windows of untouched Sentinel-2
+imagery whose own land-cover boundary follows the silhouette's edge.
+
+1. Frame extraction: each source frame becomes a white-share map, a binary mask, an edge map and
+   its two dominant colours, on a canvas that keeps the source aspect (4:3 for Bad Apple!!).
+2. Land cover: the Sentinel-2 Scene Classification Layer (20 m) is reprojected onto the prepared
+   10 m SVY21 grid. urban = SCL 5 minus bright smooth bare ground, vegetation = SCL 4,
+   water = SCL 6, bare = bright smooth SCL 5 (sand, reclaimed land).
+3. Candidate windows: every clean position x rotation x zoom-out of every scene is described by
+   smoothed urban and "neither" shares on a small point grid, cached under ``data/``.
+4. Layout: an adaptive grid. Each big block (8x8 grid) splits into four small cells (16x16) only
+   where the small cells fit the target clearly better (``margin``), with hysteresis over time.
+5. Assignment: greedy over each cell's best windows; windows may not overlap on the ground. A seam
+   pass then re-picks among each cell's best windows to continue the neighbours' land cover across
+   shared borders and to prefer the neighbours' acquisition date.
+6. Render: windows are resampled from the imagery as they are. No tone change, no overlay.
+
+Cost per descriptor point, with t the target white share, u urban and o = 0.5 water + bare:
+``(1 - t)(u + o) + t(1 - u)``, weighted up to 3x near the silhouette's edges.
+
+Animation uses sticky cells: a cell keeps its window until its target changed by more than
+``sticky`` (mean absolute change of the white share) since the window was chosen.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.ndimage import (
+    binary_dilation,
+    binary_opening,
+    distance_transform_edt,
+    gaussian_filter,
+    map_coordinates,
+    uniform_filter,
+)
+
+from . import config
+from . import features as F
+from .composition import fit_to_canvas
+from .ingestion.base import Quality
+from .library import _sample_coords
+
+log = logging.getLogger(__name__)
+
+GEO_VERSION = "geo-v1"
+LANDCOVER_VERSION = "lc-4"  # bump when classify() changes: invalidates cached window sets
+MANIFEST_SCHEMA = "sgs-geomosaic-manifest/1"
+BAD_QUALITY = (Quality.CLOUD, Quality.SHADOW, Quality.INVALID, Quality.NODATA)
+COVER_COLOURS = {"v": (20, 90, 40), "u": (235, 235, 235), "w": (40, 80, 160), "b": (220, 190, 120)}
+CHUNK = 200_000  # candidates per matmul block
+ROWS = 128  # target rows per cost block
+SEAM_POINTS = 8  # samples along a shared border
+
+
+@dataclass(frozen=True)
+class GeoConfig:
+    height: int = 1080  # output height; width follows the source aspect
+    big: int = 8  # coarse grid (cells per side)
+    small: int | None = 16  # fine grid a big block may split into; None = uniform big grid
+    margin: float = 0.04  # split when the small cells' mean cost beats the big cell's by this
+    hysteresis: float = 0.01  # a split/merge must beat the margin by this to flip over time
+    rot_step: float = 22.5
+    scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
+    budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
+    edge_weight: float = 2.0
+    topk: int = 60
+    clean_m: float = 300.0  # every window point this far from cloud, shadow and nodata
+    strict_from_m: float = 1500.0  # windows at least this wide on the ground use the strict rule
+    puff_clear_m: float = 50.0  # strict rule: distance from detected cloud puffs
+    min_land: float = 0.25  # share of a window that must be Singapore land
+    seam_weight: float = 0.1
+    date_weight: float = 0.02
+    seam_rounds: int = 2
+    stay_bonus: float = 0.02  # a re-matched cell's previous window gets this cost discount
+    sticky: float | None = 0.03  # None re-matches every cell every frame
+    gsd: float = 10.0
+
+    @property
+    def rotations(self) -> tuple[float, ...]:
+        return tuple(float(r) for r in np.arange(0, 360, self.rot_step))
+
+    def set_key(self) -> dict:
+        keys = (
+            "rot_step",
+            "scales",
+            "budget",
+            "clean_m",
+            "strict_from_m",
+            "puff_clear_m",
+        )
+        return {k: getattr(self, k) for k in (*keys, "min_land", "gsd")}
+
+
+# -- 1. frame extraction ------------------------------------------------------------------------
+@dataclass
+class FrameTarget:
+    canvas: Image.Image
+    white: np.ndarray  # (H, W) float 0..1
+    mask: np.ndarray  # (H, W) bool, white >= 0.5
+    edges: np.ndarray  # (H, W) bool, both sides of the mask boundary
+    colours: list[tuple[int, int, int]]  # two dominant colours of the source frame
+
+
+def output_size(src_size: tuple[int, int], height: int) -> tuple[int, int]:
+    """Canvas that keeps the source aspect (no letterbox bars), even width."""
+    w, h = src_size
+    return 2 * round(height * w / h / 2), height
+
+
+def extract(img: Image.Image, size: tuple[int, int]) -> FrameTarget:
+    canvas = fit_to_canvas(img, size)
+    white = F.luma(np.asarray(canvas))
+    mask = white >= 0.5
+    edges = (mask ^ binary_dilation(mask)) | (mask ^ ~binary_dilation(~mask))
+    pal = img.convert("RGB").quantize(2).getpalette()[:6]
+    return FrameTarget(canvas, white, mask, edges, [tuple(pal[i : i + 3]) for i in (0, 3)])
+
+
+def grid_boxes(size: tuple[int, int], g: int) -> list[tuple[int, int, int, int]]:
+    W, H = size
+    xs = [round(i * W / g) for i in range(g + 1)]
+    ys = [round(j * H / g) for j in range(g + 1)]
+    return [(xs[i], ys[j], xs[i + 1], ys[j + 1]) for j in range(g) for i in range(g)]
+
+
+def grid_targets(ft: FrameTarget, g: int, desc: tuple[int, int]):
+    """Per cell of a g x g grid: white share and edge share on the descriptor point grid."""
+    dw, dh = desc
+    t, e = [], []
+    boxes = grid_boxes(ft.canvas.size, g)
+    for x0, y0, x1, y1 in boxes:
+        for arr, out in ((ft.white, t), (ft.edges.astype(np.float32), e)):
+            im = Image.fromarray(arr[y0:y1, x0:x1].astype(np.float32), mode="F")
+            out.append(np.asarray(im.resize((dw, dh), Image.Resampling.BOX)).ravel())
+    return np.clip(np.array(t), 0, 1), np.clip(np.array(e), 0, 1), boxes
+
+
+# -- 2. land cover --------------------------------------------------------------------------------
+def cloud_puffs(img: np.ndarray, luma: np.ndarray | None = None) -> np.ndarray:
+    """Small fair-weather clouds the SCL misses: soft, bluish-white blobs over vegetation.
+
+    A pixel is a puff when its smoothed brightness stands 0.08 above the local mean (410 m), it is
+    not redder than it is blue (sand, paths and roofs are), the blob survives a 3x3 opening (roads
+    and paths are thin), and the neighbourhood is mostly dark vegetation (so town roofs are not).
+    """
+    rgb = np.moveaxis(img, 0, -1).astype(np.float32) / 255
+    luma = F.luma(np.moveaxis(img, 0, -1)) if luma is None else luma
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    soft = gaussian_filter(luma, 1.5)
+    puff = (soft - uniform_filter(luma, 41) > 0.08) & (b >= r - 0.01)
+    puff = binary_opening(puff, np.ones((3, 3), bool))
+    veg = ((g > r) & (luma < 0.35)).astype(np.float32)
+    return puff & (uniform_filter(veg, 41) > 0.4)
+
+
+def classify(
+    img: np.ndarray, scl: np.ndarray, quality: np.ndarray, land: np.ndarray, cfg: GeoConfig
+):
+    """Land-cover layers on the prepared grid. ``img`` (3, H, W) uint8, others (H, W)."""
+    luma = F.luma(np.moveaxis(img, 0, -1))
+    m = uniform_filter(luma, 5)
+    sd = np.sqrt(np.maximum(uniform_filter(luma**2, 5) - m**2, 0))
+    bare = (scl == 5) & (m > 0.5) & (sd < 0.06)
+    urban = (scl == 5) & ~bare
+    veg = scl == 4
+    water = scl == 6
+    bad = np.isin(quality, BAD_QUALITY)
+    ok_place = (land == 1) | water
+    clean = (distance_transform_edt(~bad) > cfg.clean_m / cfg.gsd) & ok_place
+    # big windows also keep clear of small cloud puffs the SCL misses
+    strict = clean & (distance_transform_edt(~cloud_puffs(img, luma)) > cfg.puff_clear_m / cfg.gsd)
+    f32 = lambda a: a.astype(np.float32)  # noqa: E731
+    return {
+        "u": f32(urban), "v": f32(veg), "w": f32(water), "b": f32(bare),
+        "o": f32(0.5 * water + bare), "allowed": f32(clean), "strict": f32(strict),
+        "land": f32(land == 1),
+    }  # fmt: skip
+
+
+@dataclass
+class Scene:
+    id: str
+    date: str
+    img: np.ndarray  # (3, H, W) uint8, untouched prepared imagery
+    transform: object  # affine, SVY21
+    layers: dict
+
+
+def load_scene(scene_id: str, cfg: GeoConfig, coverage_svy21=None) -> Scene:
+    import rasterio
+    import rasterio.features
+    import rasterio.warp
+
+    from . import boundary, geo
+
+    prep = config.scenes_dir() / scene_id
+    raw = config.source_dir() / "sentinel-2" / scene_id
+    with rasterio.open(prep / "image.tif") as s:
+        img, T, crs, shape = s.read(), s.transform, s.crs, (s.height, s.width)
+    with rasterio.open(prep / "quality.tif") as s:
+        q = s.read(1)
+    scl = np.zeros(shape, np.uint8)
+    with rasterio.open(raw / "scl.tif") as s:
+        rasterio.warp.reproject(
+            s.read(1), scl, src_transform=s.transform, src_crs=s.crs,
+            dst_transform=T, dst_crs=crs, resampling=rasterio.warp.Resampling.nearest,
+        )  # fmt: skip
+    if coverage_svy21 is None:
+        coverage_svy21 = geo.transform_geom(
+            boundary.coverage_geometry(boundary.load_planning_areas(boundary.default_path())),
+            geo.WGS84,
+            geo.SVY21,
+        )
+    land = rasterio.features.rasterize(
+        [(coverage_svy21, 1)], out_shape=shape, transform=T, dtype="uint8"
+    )
+    prov = json.loads((prep / "provenance.json").read_text())
+    date = str(prov.get("acquisition_date", ""))[:10]
+    return Scene(scene_id, date, img, T, classify(img, scl, q, land, cfg))
+
+
+# -- 3. candidate windows -----------------------------------------------------------------------
+def desc_size(cell_w: int) -> tuple[int, int]:
+    dw = int(np.clip(cell_w // 6, 8, 24))
+    return dw, max(4, round(dw * 9 / 16))
+
+
+@dataclass
+class WindowSet:
+    grid: int
+    cell_px: tuple[int, int]
+    desc: tuple[int, int]
+    meta: np.ndarray  # (N, 5): centre x, centre y (SVY21 m), scale, rotation, scene index
+    D: np.ndarray  # (2, N, dw*dh) float32: urban, neither
+
+    def __len__(self) -> int:
+        return len(self.meta)
+
+    def cost(self, t: np.ndarray, e: np.ndarray, edge_weight: float) -> np.ndarray:
+        """(B, N) mean weighted cost. Linear in the descriptors, so it is a few matmuls."""
+        wt = 1 + edge_weight * np.minimum(e * 4, 1)
+        norm = wt.sum(1, keepdims=True)
+        k1 = (wt * (1 - t)).astype(np.float32)
+        k2 = (wt * t).astype(np.float32)
+        out = np.empty((len(t), len(self)), np.float32)
+        for s in range(0, len(self), CHUNK):
+            out[:, s : s + CHUNK] = (k1 - k2) @ self.D[0, s : s + CHUNK].T
+            out[:, s : s + CHUNK] += k1 @ self.D[1, s : s + CHUNK].T
+        return (out + k2.sum(1, keepdims=True)) / norm
+
+    def ground_size(self, c: int, box_px: tuple[int, int], gsd: float) -> tuple[float, float]:
+        s = self.meta[c, 2]
+        return box_px[0] * gsd / s, box_px[1] * gsd / s
+
+    def radius(self, c: int, gsd: float) -> float:
+        """Exclusion disc on the ground: two chosen windows' discs may not overlap."""
+        return 0.3 * self.cell_px[0] * gsd / self.meta[c, 2]
+
+    def side(self, c: np.ndarray, side: str) -> np.ndarray:
+        """(2, len(c), L) descriptor values along one side, in output orientation."""
+        dw, dh = self.desc
+        d = self.D[:, c].reshape(2, len(c), dh, dw)
+        return {"top": d[:, :, 0], "bottom": d[:, :, -1], "left": d[:, :, :, 0],
+                "right": d[:, :, :, -1]}[side]  # fmt: skip
+
+
+def scene_candidates(scene: Scene, cell_px, desc, cfg: GeoConfig):
+    lc, T = scene.layers, scene.transform
+    h_px, w_px = lc["u"].shape
+    dw, dh = desc
+    area = h_px * w_px * cfg.gsd**2
+    stride = max(np.sqrt(area / (cfg.budget / (len(cfg.rotations) * len(cfg.scales)))), 5 * cfg.gsd)
+    metas, descs = [], []
+    for scale in cfg.scales:
+        w, h = cell_px[0] * cfg.gsd / scale, cell_px[1] * cfg.gsd / scale
+        rule = lc["strict"] if w >= cfg.strict_from_m else lc["allowed"]
+        sig = max((w / dw) / cfg.gsd / 2, 0.5)
+        sm = {k: gaussian_filter(lc[k], sig) for k in ("u", "o")}
+        xs = np.arange(T.c + w / 2, T.c + w_px * cfg.gsd - w / 2, stride)
+        ys = np.arange(T.f - h_px * cfg.gsd + w / 2, T.f - w / 2, stride)
+        cx, cy = (a.ravel() for a in np.meshgrid(xs, ys))
+        for rot in cfg.rotations:
+            rc = np.stack(
+                [_sample_coords(T, x, y, w, h, rot, dw, dh) for x, y in zip(cx, cy, strict=True)], 1
+            )
+            flat = rc.reshape(2, -1)
+            ok = map_coordinates(rule, flat, order=0, cval=0).reshape(len(cx), -1)
+            land = map_coordinates(lc["land"], flat, order=0, cval=0).reshape(len(cx), -1)
+            keep = (ok.min(1) == 1) & (land.mean(1) >= cfg.min_land)
+            if not keep.any():
+                continue
+            sub = rc[:, keep].reshape(2, -1)
+            descs.append(
+                np.stack(
+                    [map_coordinates(sm[k], sub, order=1).reshape(keep.sum(), -1) for k in "uo"]
+                ).astype(np.float16)
+            )
+            n = int(keep.sum())
+            metas.append(np.stack([cx[keep], cy[keep], np.full(n, scale), np.full(n, rot)], 1))
+    if not metas:
+        return np.zeros((0, 4)), np.zeros((2, 0, dw * dh), np.float16)
+    return np.concatenate(metas), np.concatenate(descs, axis=1)
+
+
+def cache_dir() -> Path:
+    return config.data_dir() / "processed" / "geomosaic"
+
+
+def build_set(scenes: list[Scene], g: int, size: tuple[int, int], cfg: GeoConfig) -> WindowSet:
+    """All candidate windows for a g x g grid cell, cached by scenes and settings."""
+    cell_px = (size[0] // g, size[1] // g)
+    desc = desc_size(cell_px[0])
+    key = {
+        "v": GEO_VERSION,
+        "lc": LANDCOVER_VERSION,
+        "scenes": [s.id for s in scenes],
+        "cell": cell_px,
+        **cfg.set_key(),
+    }
+    digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+    path = cache_dir() / f"set_{g}_{cell_px[0]}x{cell_px[1]}_{digest}.npz"
+    if path.exists():
+        z = np.load(path)
+        log.info("window set %dx%d: %d candidates (cached)", g, g, len(z["meta"]))
+        return WindowSet(g, cell_px, desc, z["meta"], z["D"].astype(np.float32))
+    t0 = time.perf_counter()
+    metas, descs = [], []
+    for si, sc in enumerate(scenes):
+        m, d = scene_candidates(sc, cell_px, desc, cfg)
+        metas.append(np.c_[m, np.full(len(m), si)])
+        descs.append(d)
+    meta = np.concatenate(metas)
+    D = np.concatenate(descs, axis=1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, D=D, meta=meta)
+    (path.with_suffix(".json")).write_text(json.dumps(key, indent=2))
+    log.info(
+        "window set %dx%d: cell %s px, desc %s, %d candidates (%.0fs)",
+        g, g, cell_px, desc, len(meta), time.perf_counter() - t0,
+    )  # fmt: skip
+    return WindowSet(g, cell_px, desc, meta, D.astype(np.float32))
+
+
+# -- 4/5. layout, assignment and seams ------------------------------------------------------------
+@dataclass
+class Cell:
+    box: tuple[int, int, int, int]
+    grid: int  # which window set
+    cand: int = -1
+    anchor: np.ndarray | None = None  # target when the window was chosen
+    cost: float = 0.0
+    top: tuple | None = None  # (candidates, costs) considered by the seam pass
+
+
+@dataclass
+class StepResult:
+    cells: list[Cell]
+    changed: list[tuple[int, int, int, int]]  # boxes whose window changed
+    metrics: dict = field(default_factory=dict)
+
+
+class Occupancy:
+    """Chosen windows as ground discs, in spatial-hash bins, so overlap checks stay local."""
+
+    def __init__(self, bin_m: float):
+        self.bin = bin_m
+        self.bins: dict[tuple[int, int], dict] = {}
+        self.where: dict = {}
+
+    def _b(self, x, y):
+        return int(x // self.bin), int(y // self.bin)
+
+    def free(self, x: float, y: float, r: float, exclude=None) -> bool:
+        bx, by = self._b(x, y)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for k, (ux, uy, ur) in self.bins.get((bx + dx, by + dy), {}).items():
+                    if k != exclude and (x - ux) ** 2 + (y - uy) ** 2 < (r + ur) ** 2:
+                        return False
+        return True
+
+    def add(self, key, x, y, r) -> None:
+        self.remove(key)
+        b = self._b(x, y)
+        self.bins.setdefault(b, {})[key] = (x, y, r)
+        self.where[key] = b
+
+    def remove(self, key) -> None:
+        b = self.where.pop(key, None)
+        if b is not None:
+            self.bins[b].pop(key, None)
+
+
+def neighbours(boxes: list[tuple[int, int, int, int]]) -> list[list[tuple[int, str, str, tuple]]]:
+    """For each box: (other index, my side, their side, (lo, hi) shared span in px)."""
+    b = np.array(boxes)
+    out: list[list] = [[] for _ in boxes]
+    for i, (x0, y0, x1, y1) in enumerate(boxes):
+        lo_y, hi_y = np.maximum(b[:, 1], y0), np.minimum(b[:, 3], y1)
+        lo_x, hi_x = np.maximum(b[:, 0], x0), np.minimum(b[:, 2], x1)
+        for j in np.flatnonzero((b[:, 0] == x1) & (hi_y > lo_y)):
+            out[i].append((int(j), "right", "left", (int(lo_y[j]), int(hi_y[j]))))
+        for j in np.flatnonzero((b[:, 2] == x0) & (hi_y > lo_y)):
+            out[i].append((int(j), "left", "right", (int(lo_y[j]), int(hi_y[j]))))
+        for j in np.flatnonzero((b[:, 1] == y1) & (hi_x > lo_x)):
+            out[i].append((int(j), "bottom", "top", (int(lo_x[j]), int(hi_x[j]))))
+        for j in np.flatnonzero((b[:, 3] == y0) & (hi_x > lo_x)):
+            out[i].append((int(j), "top", "bottom", (int(lo_x[j]), int(hi_x[j]))))
+    return out
+
+
+def _profile(ws: WindowSet, cands: np.ndarray, box, side: str, span) -> np.ndarray:
+    """(2, len(cands), SEAM_POINTS) land cover along ``span`` of one side of ``box``."""
+    vals = ws.side(cands, side)  # (2, K, L)
+    L = vals.shape[-1]
+    lo, hi = (box[1], box[3]) if side in ("left", "right") else (box[0], box[2])
+    px = span[0] + (np.arange(SEAM_POINTS) + 0.5) * (span[1] - span[0]) / SEAM_POINTS
+    pos = np.clip((px - lo) / (hi - lo) * L - 0.5, 0, L - 1)
+    i0 = np.floor(pos).astype(int)
+    i1 = np.minimum(i0 + 1, L - 1)
+    f = pos - i0
+    return vals[..., i0] * (1 - f) + vals[..., i1] * f
+
+
+class GeoMatcher:
+    """Frame-by-frame layout and window choice, with sticky cells. Deterministic."""
+
+    def __init__(self, scenes: list[Scene], sets: dict[int, WindowSet], cfg: GeoConfig, size):
+        self.scenes, self.sets, self.cfg, self.size = scenes, sets, cfg, size
+        self.big_boxes = grid_boxes(size, cfg.big)
+        self.small_boxes = grid_boxes(size, cfg.small) if cfg.small else None
+        self.f = (cfg.small // cfg.big) if cfg.small else 1
+        bin_m = max(ws.cell_px[0] for ws in sets.values()) * cfg.gsd / min(cfg.scales) * 0.6
+        self.occ = Occupancy(bin_m)
+        self.split = np.zeros(cfg.big * cfg.big, bool)
+        self.block_anchor: list[np.ndarray | None] = [None] * (cfg.big * cfg.big)
+        self.cells: dict = {}  # ("B", b) or ("S", k) -> Cell
+
+    # keys and geometry
+    def kids(self, b: int) -> list[int]:
+        g, s, f = self.cfg.big, self.cfg.small, self.f
+        bx, by = b % g, b // g
+        return [(by * f + dy) * s + bx * f + dx for dy in range(f) for dx in range(f)]
+
+    def _disc(self, cell: Cell):
+        ws = self.sets[cell.grid]
+        x, y = ws.meta[cell.cand, :2]
+        return x, y, ws.radius(cell.cand, self.cfg.gsd)
+
+    def _free(self, key, grid: int, c: int) -> bool:
+        ws = self.sets[grid]
+        x, y = ws.meta[c, :2]
+        return self.occ.free(x, y, ws.radius(c, self.cfg.gsd), exclude=key)
+
+    def _take(self, key, cell: Cell, c: int, cost: float, anchor) -> None:
+        cell.cand, cell.cost, cell.anchor = int(c), float(cost), anchor
+        self.occ.add(key, *self._disc(cell))
+
+    def _release(self, key) -> Cell | None:
+        self.occ.remove(key)
+        return self.cells.pop(key, None)
+
+    @staticmethod
+    def _changed(a, b, sticky) -> bool:
+        return a is None or sticky is None or float(np.abs(a - b).mean()) > sticky
+
+    def _costs(self, grid: int, t: np.ndarray, e: np.ndarray):
+        """Top-k candidates per target row and their costs, best first."""
+        ws = self.sets[grid]
+        k = min(self.cfg.topk, len(ws))
+        idx, val = [], []
+        for s in range(0, len(t), ROWS):
+            c = ws.cost(t[s : s + ROWS], e[s : s + ROWS], self.cfg.edge_weight)
+            part = np.argpartition(c, k - 1, axis=1)[:, :k]
+            pv = np.take_along_axis(c, part, 1)
+            o = np.argsort(pv, axis=1, kind="stable")
+            idx.append(np.take_along_axis(part, o, 1))
+            val.append(np.take_along_axis(pv, o, 1))
+        return np.concatenate(idx), np.concatenate(val)
+
+    def step(self, ft: FrameTarget) -> StepResult:
+        cfg = self.cfg
+        t0 = time.perf_counter()
+        wb = self.sets[cfg.big]
+        tb, eb, _ = grid_targets(ft, cfg.big, wb.desc)
+        if cfg.small:
+            wsm = self.sets[cfg.small]
+            ts, es, _ = grid_targets(ft, cfg.small, wsm.desc)
+        nb = cfg.big * cfg.big
+        # blocks to review: the big target moved, or (split) one of the small cells did
+        dirty = []
+        for b in range(nb):
+            moved = self._changed(self.block_anchor[b], tb[b], cfg.sticky)
+            kids_moved = self.split[b] and any(
+                self._changed(self.cells[("S", k)].anchor, ts[k], cfg.sticky) for k in self.kids(b)
+            )
+            if moved or kids_moved:
+                dirty.append(b)
+        todo: dict = {}  # key -> (top-k candidates, their costs, target, edges)
+        if dirty:
+            bi, bv = self._costs(cfg.big, tb[dirty], eb[dirty])
+            big_best = {b: (bi[n], bv[n], tb[b], eb[b]) for n, b in enumerate(dirty)}
+            small_best = {}
+            if cfg.small:
+                kid_rows = [k for b in dirty for k in self.kids(b)]
+                si, sv = self._costs(cfg.small, ts[kid_rows], es[kid_rows])
+                small_best = {k: (si[n], sv[n], ts[k], es[k]) for n, k in enumerate(kid_rows)}
+            for b in dirty:
+                first = self.block_anchor[b] is None
+                self.block_anchor[b] = tb[b]
+                was = bool(self.split[b])
+                now = False
+                if cfg.small:
+                    gain = big_best[b][1][0] - np.mean([small_best[k][1][0] for k in self.kids(b)])
+                    edge = (
+                        cfg.margin
+                        if first
+                        else cfg.margin + (-cfg.hysteresis if was else cfg.hysteresis)
+                    )
+                    now = bool(gain > edge)
+                self.split[b] = now
+                kids = self.kids(b) if cfg.small else []
+                if first or now != was:  # new or flipped layout: every cell of the block
+                    for key in [("B", b)] + [("S", k) for k in kids]:
+                        self._release(key)
+                    if now:
+                        todo.update({("S", k): small_best[k] for k in kids})
+                    else:
+                        todo[("B", b)] = big_best[b]
+                elif now:
+                    for k in kids:
+                        if self._changed(self.cells[("S", k)].anchor, ts[k], cfg.sticky):
+                            todo[("S", k)] = small_best[k]
+                else:
+                    todo[("B", b)] = big_best[b]
+        prev = {key: self.cells[key].cand for key in todo if key in self.cells}
+        for key in todo:
+            self._release(key)
+        self._assign(todo, prev)
+        t1 = time.perf_counter()
+        seam_moves = self._seams(set(todo), prev)
+        changed = [self.cells[key].box for key in todo if prev.get(key, -1) != self.cells[key].cand]
+        cells = [self.cells[k] for k in sorted(self.cells, key=lambda k: self.cells[k].box[::-1])]
+        scene_of = [int(self.sets[c.grid].meta[c.cand, 4]) for c in cells]
+        metrics = {
+            "tiles": len(cells),
+            "big_tiles": sum(1 for c in cells if c.grid == cfg.big),
+            "rematched_cells": len(todo),
+            "window_changes": len(changed),
+            "seam_moves": seam_moves,
+            "mean_cost": float(np.mean([c.cost for c in cells])),
+            "dates_used": len(set(scene_of)),
+            "match_s": round(t1 - t0, 3),
+        }
+        return StepResult(cells, changed, metrics)
+
+    def _assign(self, todo: dict, prev: dict) -> None:
+        """Greedy over (cell, candidate) pairs by cost; the previous window gets a discount."""
+        pairs = []
+        for key, (idx, val, _, _) in todo.items():
+            v = val.astype(np.float64)
+            if key in prev:
+                v[idx == prev[key]] -= self.cfg.stay_bonus
+            pairs += [(float(v[n]), key, int(idx[n]), float(val[n])) for n in range(len(idx))]
+        pairs.sort(key=lambda p: (p[0], p[1], p[2]))
+        for _, key, c, cost in pairs:
+            grid = self._grid(key)
+            if key not in self.cells and self._free(key, grid, c):
+                self._new_cell(key, c, cost, todo[key])
+        for key in [k for k in todo if k not in self.cells]:  # top-k exhausted: full row
+            _, _, t, e = todo[key]
+            grid = self._grid(key)
+            row = self.sets[grid].cost(t[None], e[None], self.cfg.edge_weight)[0]
+            for c in np.argsort(row, kind="stable"):
+                if self._free(key, grid, int(c)):
+                    self._new_cell(key, int(c), float(row[c]), todo[key])
+                    break
+
+    def _grid(self, key) -> int:
+        return self.cfg.big if key[0] == "B" else self.cfg.small
+
+    def _new_cell(self, key, c: int, cost: float, entry) -> None:
+        idx, val, t, _ = entry
+        box = self.big_boxes[key[1]] if key[0] == "B" else self.small_boxes[key[1]]
+        cell = Cell(box, self._grid(key))
+        cell.top = (idx, val)
+        self.cells[key] = cell
+        self._take(key, cell, c, cost, t)
+
+    def _seams(self, keys: set, prev: dict) -> int:
+        """Re-pick re-matched cells among their best windows to continue neighbours' land cover."""
+        cfg = self.cfg
+        if not keys or (cfg.seam_weight <= 0 and cfg.date_weight <= 0):
+            return 0
+        order = sorted(self.cells, key=lambda k: self.cells[k].box[::-1])
+        pos = {k: n for n, k in enumerate(order)}
+        nbrs = neighbours([self.cells[k].box for k in order])
+        moves = 0
+        for _ in range(cfg.seam_rounds):
+            moved = 0
+            for key in sorted(keys, key=lambda k: pos[k]):
+                cell = self.cells[key]
+                ws = self.sets[cell.grid]
+                cands, base = cell.top
+                score = base.astype(np.float64).copy()
+                if key in prev:
+                    score[cands == prev[key]] -= cfg.stay_bonus
+                for j, mine, theirs, span in nbrs[pos[key]]:
+                    other = self.cells[order[j]]
+                    ows = self.sets[other.grid]
+                    a = _profile(ws, cands, cell.box, mine, span)
+                    b = _profile(ows, np.array([other.cand]), other.box, theirs, span)
+                    score += cfg.seam_weight * np.abs(a - b).mean(axis=(0, 2)) / len(nbrs[pos[key]])
+                    diff_date = ws.meta[cands, 4] != ows.meta[other.cand, 4]
+                    score += cfg.date_weight * diff_date / len(nbrs[pos[key]])
+                for n in np.argsort(score, kind="stable"):
+                    c = int(cands[n])
+                    if c == cell.cand:
+                        break
+                    if self._free(key, cell.grid, c):
+                        self._take(key, cell, c, float(base[n]), cell.anchor)
+                        moved += 1
+                        break
+            moves += moved
+            if not moved:
+                break
+        return moves
+
+
+# -- 6. render ----------------------------------------------------------------------------------
+class GeoCompositor:
+    """Keeps the frame canvas and the urban mask; re-renders only boxes whose window changed."""
+
+    def __init__(self, scenes: list[Scene], sets: dict[int, WindowSet], cfg: GeoConfig, size):
+        self.scenes, self.sets, self.cfg = scenes, sets, cfg
+        self.frame = np.zeros((size[1], size[0], 3), np.uint8)
+        self.urban = np.zeros((size[1], size[0]), bool)
+        self.cover = np.zeros((size[1], size[0], 3), np.uint8)
+        self.drawn: dict = {}  # box -> (grid, cand)
+
+    def window(self, cell: Cell, *, cover: bool = False):
+        ws = self.sets[cell.grid]
+        cx, cy, scale, rot, si = ws.meta[cell.cand]
+        sc = self.scenes[int(si)]
+        x0, y0, x1, y1 = cell.box
+        pw, ph = x1 - x0, y1 - y0
+        gw, gh = pw * self.cfg.gsd / scale, ph * self.cfg.gsd / scale
+        rc = _sample_coords(sc.transform, cx, cy, gw, gh, rot, pw, ph)
+        rgb = np.stack([map_coordinates(sc.img[k], rc, order=1, prefilter=False) for k in range(3)])
+        urban = map_coordinates(sc.layers["u"], rc, order=0) > 0.5
+        col = None
+        if cover:
+            col = np.zeros((ph, pw, 3), np.uint8)
+            for k, c in COVER_COLOURS.items():
+                col[map_coordinates(sc.layers[k], rc, order=0) > 0.5] = c
+        return rgb.transpose(1, 2, 0).astype(np.uint8), urban, col
+
+    def render(self, cells: list[Cell], *, cover: bool = False) -> np.ndarray:
+        boxes = {c.box for c in cells}
+        for box in [b for b in self.drawn if b not in boxes]:
+            del self.drawn[box]
+        for c in cells:
+            if self.drawn.get(c.box) == (c.grid, c.cand) and not cover:
+                continue
+            rgb, urban, col = self.window(c, cover=cover)
+            x0, y0, x1, y1 = c.box
+            self.frame[y0:y1, x0:x1] = rgb
+            self.urban[y0:y1, x0:x1] = urban
+            if col is not None:
+                self.cover[y0:y1, x0:x1] = col
+            self.drawn[c.box] = (c.grid, c.cand)
+        return self.frame
+
+
+def agreement(urban: np.ndarray, mask: np.ndarray) -> dict:
+    """How well real built-up land reproduces the frame's white areas, pixel by pixel."""
+    inter = float((urban & mask).sum())
+    union = float((urban | mask).sum())
+    return {
+        "pixel_agreement": round(float((urban == mask).mean()), 4),
+        "white_iou": round(inter / union, 4) if union else 1.0,
+    }
+
+
+def window_row(scenes: list[Scene], sets, cfg: GeoConfig, cell: Cell) -> dict:
+    ws = sets[cell.grid]
+    cx, cy, scale, rot, si = ws.meta[cell.cand]
+    pw, ph = cell.box[2] - cell.box[0], cell.box[3] - cell.box[1]
+    gw, gh = ws.ground_size(cell.cand, (pw, ph), cfg.gsd)
+    sc = scenes[int(si)]
+    return {
+        "scene": sc.id,
+        "date": sc.date,
+        "centre_svy21_m": [round(float(cx), 1), round(float(cy), 1)],
+        "rotation_deg": float(rot),
+        "scale": float(scale),
+        "ground_m": [round(gw, 1), round(gh, 1)],
+        "grid": cell.grid,
+    }
+
+
+def config_record(cfg: GeoConfig) -> dict:
+    d = asdict(cfg)
+    d["scales"] = list(cfg.scales)
+    return d
+
+
+# -- drivers ---------------------------------------------------------------------------------------
+def prepare(scene_ids: list[str], cfg: GeoConfig, size: tuple[int, int]):
+    t0 = time.perf_counter()
+    scenes = [load_scene(s, cfg) for s in scene_ids]
+    log.info("land cover ready for %d scenes (%.0fs)", len(scenes), time.perf_counter() - t0)
+    grids = [g for g in (cfg.big, cfg.small) if g]
+    return scenes, {g: build_set(scenes, g, size, cfg) for g in grids}
+
+
+def _scene_rows(scenes: list[Scene]) -> list[dict]:
+    return [{"scene": s.id, "date": s.date} for s in scenes]
+
+
+def _manifest(scenes, sets, cfg, target: dict, output: dict, frames: list, windows: list) -> dict:
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "engine": GEO_VERSION,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "config": config_record(cfg),
+        "scenes": _scene_rows(scenes),
+        "window_sets": {
+            str(g): {"cell_px": ws.cell_px, "candidates": len(ws)} for g, ws in sets.items()
+        },
+        "imagery_note": "Windows are resampled from Sentinel-2 L2A true colour as-is: no tone change, no overlay.",
+        "target": target,
+        "output": output,
+        "windows": windows,
+        "frames": frames,
+    }
+
+
+class _WindowTable:
+    def __init__(self, scenes, sets, cfg):
+        self.scenes, self.sets, self.cfg = scenes, sets, cfg
+        self.index: dict = {}
+        self.rows: list[dict] = []
+
+    def ref(self, cell: Cell) -> int:
+        key = (cell.grid, cell.cand, cell.box[2] - cell.box[0], cell.box[3] - cell.box[1])
+        if key not in self.index:
+            self.index[key] = len(self.rows)
+            self.rows.append(window_row(self.scenes, self.sets, self.cfg, cell))
+        return self.index[key]
+
+
+def render_stills(
+    scene_ids, frames_dir: Path, frame_numbers: list[int], out_dir: Path, cfg: GeoConfig, tag: str
+) -> list[dict]:
+    """One still per frame number: ``geo_<tag>_<frame>.jpg`` plus a source | land cover | satellite strip."""
+    src = Image.open(frames_dir / f"frame_{frame_numbers[0]:06d}.png")
+    size = output_size(src.size, cfg.height)
+    scenes, sets = prepare(scene_ids, cfg, size)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for fr in frame_numbers:
+        ft = extract(Image.open(frames_dir / f"frame_{fr:06d}.png"), size)
+        res = GeoMatcher(scenes, sets, cfg, size).step(ft)
+        comp = GeoCompositor(scenes, sets, cfg, size)
+        frame = comp.render(res.cells, cover=True)
+        metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
+        stem = out_dir / f"geo_{tag}_{fr}"
+        Image.fromarray(frame).save(stem.with_suffix(".jpg"), quality=90)
+        W, H = size
+        strip = Image.new("RGB", (W // 2 * 3, H // 2))
+        for k, im in enumerate((ft.canvas, Image.fromarray(comp.cover), Image.fromarray(frame))):
+            strip.paste(im.resize((W // 2, H // 2)), (k * W // 2, 0))
+        strip.save(stem.with_name(stem.name + "_strip.jpg"), quality=88)
+        table = _WindowTable(scenes, sets, cfg)
+        cells = [[*c.box, table.ref(c)] for c in res.cells]
+        m = _manifest(
+            scenes, sets, cfg,
+            {"frames_dir": frames_dir.name, "frame": fr, "source_size": list(src.size)},
+            {"file_name": stem.with_suffix(".jpg").name, "size": list(size)},
+            [{"frame": fr, "cells": cells, "metrics": metrics}],
+            table.rows,
+        )  # fmt: skip
+        stem.with_name(stem.name + ".manifest.json").write_text(json.dumps(m, indent=1))
+        log.info("still %d: %s", fr, metrics)
+        results.append({"frame": fr, "file": str(stem.with_suffix(".jpg")), **metrics})
+    return results
+
+
+def render_geomosaic(
+    scene_ids: list[str],
+    frames_dir: Path,
+    output: Path,
+    cfg: GeoConfig,
+    *,
+    start: int = 0,
+    count: int | None = None,
+    audio: Path | None = None,
+    comparison: bool = True,
+    crf: int = 18,
+) -> dict:
+    """Match and render frames ``start``..``start+count`` to ``output`` (mp4) + manifest + poster."""
+    from . import video
+    from .animation import _frame_list, eval_fraction
+
+    record, frames = _frame_list(frames_dir, start, count)
+    fps = record["output_fps"]
+    src = Image.open(frames_dir / frames[0]["file"])
+    size = output_size(src.size, cfg.height)
+    scenes, sets = prepare(scene_ids, cfg, size)
+    matcher = GeoMatcher(scenes, sets, cfg, size)
+    comp = GeoCompositor(scenes, sets, cfg, size)
+    table = _WindowTable(scenes, sets, cfg)
+    t_start = frames[0]["timestamp_ms"] / 1000
+    enc = video.open_encoder(
+        output, size, fps, audio=audio, audio_start_s=t_start,
+        audio_duration_s=len(frames) / eval_fraction(fps), crf=crf,
+    )  # fmt: skip
+    out_frames = []
+    t_all = time.perf_counter()
+    try:
+        for k, fr in enumerate(frames):
+            ft = extract(Image.open(frames_dir / fr["file"]), size)
+            res = matcher.step(ft)
+            img = comp.render(res.cells)
+            enc.stdin.write(img.tobytes())
+            if k == len(frames) // 2:
+                Image.fromarray(img).save(output.with_suffix(".poster.jpg"), quality=88)
+            metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
+            out_frames.append(
+                {
+                    "frame": fr["frame"],
+                    "timestamp_ms": fr["timestamp_ms"],
+                    "source_frame_sha256": fr["sha256"],
+                    "colours": [list(c) for c in ft.colours],
+                    "cells": [[*c.box, table.ref(c)] for c in res.cells],
+                    "metrics": metrics,
+                }
+            )
+            if k % 25 == 0 or k == len(frames) - 1:
+                log.info("frame %d/%d (src %d): %s", k + 1, len(frames), fr["frame"], metrics)
+    finally:
+        video.close_encoder(enc)
+    summary = {
+        "frames": len(out_frames),
+        "distinct_windows": len(table.rows),
+        "render_s": round(time.perf_counter() - t_all, 1),
+    }
+    for key in (
+        "pixel_agreement",
+        "white_iou",
+        "tiles",
+        "big_tiles",
+        "rematched_cells",
+        "window_changes",
+        "match_s",
+    ):
+        summary[f"mean_{key}"] = round(float(np.mean([f["metrics"][key] for f in out_frames])), 4)
+    m = _manifest(
+        scenes, sets, cfg,
+        {
+            "frames_dir": frames_dir.name, "source_file": record["source_file"],
+            "source_sha256": record["source_sha256"], "fps": fps,
+            "first_frame": frames[0]["frame"], "frame_count": len(frames),
+            "source_size": list(src.size),
+        },
+        {"file_name": output.name, "size": list(size), "crf": crf, "audio": audio.name if audio else None},
+        out_frames,
+        table.rows,
+    )  # fmt: skip
+    m["summary"] = summary
+    stem = output.with_suffix("")
+    stem.with_name(stem.name + ".manifest.json").write_text(json.dumps(m, separators=(",", ":")))
+    if comparison:
+        half = (2 * round(540 * size[0] / size[1] / 2), 540)
+        video.comparison_video(
+            output, frames_dir, frames[0]["frame"], fps,
+            stem.with_name(stem.name + ".comparison.mp4"), half=half,
+        )  # fmt: skip
+    log.info("geomosaic written: %s %s", output.name, summary)
+    return m

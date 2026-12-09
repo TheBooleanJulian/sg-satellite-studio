@@ -23,6 +23,13 @@ which Sentinel-2 scene and date, and under what licence. Nothing is AI-generated
 The first showcase is *Bad Apple!! — Singapore Satellite Edition*. Any MP4, MOV, WebM or GIF
 animation works.
 
+There are two engines. The **geomosaic** (`geomosaic`, recommended) draws the silhouette with
+real Singapore edges: black becomes forest, white becomes built-up land, and each block is a
+1–3.6 km window of untouched imagery whose own tree line traces the animation's outline. The
+**photomosaic** (`mosaic`, `animate`) matches many small tiles on brightness.
+
+**Live showcase:** [sg-satellite-studio.thebooleanjulian.dev](https://sg-satellite-studio.thebooleanjulian.dev)
+
 ## Features
 
 - **Real imagery pipeline:** Sentinel-2 L2A scenes from the open Earth Search catalogue. Only the
@@ -35,6 +42,12 @@ animation works.
 - **Tile zoom and rotation:** `--zooms 0.5,1,2` zooms out or in on the ground; `--rotations
   0,90,180,270` (any angle) turns the footprint. Variants are resampled from the scene along their
   true rotated or scaled footprint and recorded as such.
+- **Geomosaic (land-cover matching):** frames are reduced to white share, mask and edges; the
+  Sentinel-2 scene classification gives urban, vegetation, water and bare land; about 800,000
+  candidate windows (positions × 16 rotations × 4 zoom-outs × scenes) are scored on how well
+  their land cover traces the silhouette. An adaptive 8×8 → 16×16 layout, no ground overlap
+  between windows, a seam pass for continuous land cover and dates, sticky cells, a stricter
+  cloud rule for big windows, and output in the source aspect (4:3, no bars).
 - **Looks like Singapore:** light areas are built from housing estates and urban blocks, dark
   areas from forest, parks and water, and a spread penalty draws places from across the island.
 - **Photomosaic engine:** luminance and sub-cell layout matching, then an optimal global
@@ -85,7 +98,11 @@ $PY -m sg_satellite.cli fetch-video --url "https://youtu.be/FtutLA63Cp8" --name 
 $PY -m sg_satellite.cli extract-frames --name bad-apple                                    # 6,572 PNGs + frames.json
 $PY -m sg_satellite.cli mosaic --input data/source/animations/bad-apple/frames/frame_001000.png --output output/frame1000.png
 
-# Animated mosaic (rotation library recommended)
+# Geomosaic (land cover): stills, then a 10 s clip; the first run builds window sets (~8 min)
+$PY -m sg_satellite.cli geomosaic --name bad-apple --stills 2250,6500,3240 --output output/geo/stills
+$PY -m sg_satellite.cli geomosaic --name bad-apple --start 30 --duration 10 --output output/geo/clip.mp4
+
+# Animated photomosaic (rotation library recommended)
 $PY -m sg_satellite.cli build-library --name sg-s2-r4 --rotations 0,90,180,270
 $PY -m sg_satellite.cli animate --name bad-apple --library sg-s2-r4 --start 30 --duration 10 --output output/anim/clip.mp4
 $PY -m sg_satellite.cli animate --name bad-apple --library sg-s2-r4 --output output/anim/full.mp4   # whole video, ~45 min
@@ -97,6 +114,10 @@ Rebuild it with `$PY -m sg_satellite.cli gallery`.
 
 Only fetch and process videos you have the right to use. Fetched media stays in the git-ignored
 `data/` folder.
+
+**Showcase site:** `python scripts/publish_site.py output/geo/clip.mp4 --stills output/geo/stills`
+re-encodes the clip and comparison without audio (under the 25 MiB asset limit) into
+`site/public/media/`; then `cd site && npx wrangler deploy`.
 
 ## Configuration
 
@@ -112,6 +133,7 @@ in `.env.example`:
 Main knobs:
 - `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
 - `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights` (e.g. `spread=0`, `water=0`), `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`, `--mapping-percentiles 2,80`, `--spread-radius`, `--spread-same-place`
+- `geomosaic`: `--layout 8a16|8`, `--margin`, `--sticky 0.03|off`, `--seam-weight`, `--date-weight`, `--height`, `--scenes`, `--stills`, plus `--start`/`--duration`, `--no-audio`, `--no-comparison`, `--crf`
 - `animate`: the mosaic options plus `--start`/`--duration` (seconds), `--sticky 0.08|off`, `--no-audio`, `--no-comparison`, `--crf`
 
 ## Project Structure
@@ -124,9 +146,11 @@ sg_satellite/            engine + CLI (python -m sg_satellite.cli)
   features.py matching.py composition.py manifest.py
   video.py               fetch / probe / frame extraction / MP4 encoding
   animation.py           sequence matching (sticky cells) and video render
+  geomosaic.py           land-cover geomosaic: windows, adaptive layout, seams, render
   gallery.py             local preview page
   coverage.py benchmark.py targets.py pipeline.py cli.py
-scripts/                 evaluation helpers
+scripts/                 evaluation helpers; publish_site.py prepares the showcase media
+site/                    static showcase page + wrangler.jsonc (Cloudflare Worker, media git-ignored)
 tests/                   unit, integration (synthetic fixtures), opt-in network tests
 docs/                    spec, architecture, sources, licensing, plan, PoC report
 data/ output/            local only, git-ignored
@@ -137,7 +161,8 @@ data/ output/            local only, git-ignored
 - [x] M0 setup · [x] M1 satellite tile library · [x] M2 single-frame mosaic
 - [x] Tile zoom and rotation variants · [x] Video fetch and frame extraction
 - [x] M3 animation matching: sticky cells, place uniqueness, rendered segments with flicker metrics
-- [x] M4 full Bad Apple!! render with audio (local; renders are not published)
+- [x] M4 full Bad Apple!! render with audio (local)
+- [x] Geomosaic engine (land cover, adaptive layout) and a live showcase of a 10 s clip, without audio
 - [ ] M5 map of each frame's tile locations · [ ] M6 web app · [ ] M7 hardening
 
 Details: [docs/development-plan.md](docs/development-plan.md) and

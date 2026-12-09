@@ -47,6 +47,14 @@ Milestones follow spec section 20.
 - [ ] Resume an interrupted render (a full run is ~45 min, so restarting is acceptable for now)
 - Renders stay local (third-party animation); `output/index.html` is the preview page.
 
+## Added 2026-12-09: geomosaic and showcase
+- [x] Land-cover geomosaic engine (`geomosaic`, `geo-v1`): frame extraction, SCL land cover,
+      candidate windows, adaptive 8→16 layout, ground non-overlap, seam pass, sticky cells,
+      stricter cloud rule for big windows, source-aspect output
+- [x] 10 s clip rendered and live without audio at sg-satellite-studio.thebooleanjulian.dev
+- [ ] Full-length geomosaic render; decide whether to publish it
+- [ ] Puff detection for small urban windows
+
 ## Milestones 5–7
 Geographic intelligence (map endpoint), web app, hardening. Not started.
 

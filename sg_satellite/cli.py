@@ -316,6 +316,62 @@ def cmd_animate(args) -> int:
     return 0
 
 
+def cmd_geomosaic(args) -> int:
+    from .animation import eval_fraction
+    from .geomosaic import GeoConfig, render_geomosaic, render_stills
+    from .video import animations_dir
+
+    frames_dir = (
+        Path(args.frames_dir) if args.frames_dir else animations_dir() / args.name / "frames"
+    )
+    scenes = (
+        args.scenes.split(",")
+        if args.scenes
+        else sorted(p.name for p in config.scenes_dir().iterdir() if (p / "image.tif").exists())
+    )
+    big, _, small = args.layout.partition("a")
+    cfg = GeoConfig(
+        height=args.height,
+        big=int(big),
+        small=int(small) if small else None,
+        margin=args.margin,
+        sticky=None if args.sticky == "off" else float(args.sticky),
+        seam_weight=args.seam_weight,
+        date_weight=args.date_weight,
+    )
+    if args.stills:
+        frames = [int(x) for x in args.stills.split(",")]
+        res = render_stills(scenes, frames_dir, frames, Path(args.output), cfg, args.layout)
+        _refresh_gallery(Path(args.output) / "x")
+        _print(res)
+        return 0
+    record = json.loads((frames_dir / "frames.json").read_text())
+    fps = eval_fraction(record["output_fps"])
+    first_ts = record["frames"][0]["timestamp_ms"] / 1000 if record["frames"] else 0.0
+    start = max(0, round((args.start - first_ts) * fps))
+    count = round(args.duration * fps) if args.duration else None
+    audio = None
+    if not args.no_audio:
+        audio = Path(args.audio) if args.audio else frames_dir.parent / record["source_file"]
+        if not audio.exists():
+            log.warning("no audio: %s not found", audio)
+            audio = None
+    m = render_geomosaic(
+        scenes,
+        frames_dir,
+        Path(args.output),
+        cfg,
+        start=start,
+        count=count,
+        audio=audio,
+        comparison=not args.no_comparison,
+        crf=args.crf,
+    )
+    _refresh_gallery(Path(args.output))
+    _print({"output": args.output, "summary": m["summary"]})
+    return 0
+
+
 def cmd_gallery(args) -> int:
     from .gallery import write_gallery
 
@@ -464,6 +520,29 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-comparison", action="store_true", help="skip the side-by-side video")
     s.add_argument("--crf", type=int, default=18, help="x264 quality (lower = better, larger)")
     s.set_defaults(func=cmd_animate)
+
+    s = sub.add_parser(
+        "geomosaic", help="land-cover geomosaic: trees for black, built-up land for white"
+    )
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--name", help="animation fetched with fetch-video, e.g. bad-apple")
+    g.add_argument("--frames-dir", help="directory written by extract-frames")
+    s.add_argument("--output", required=True, help="output .mp4, or a directory with --stills")
+    s.add_argument("--stills", help="comma-separated frame numbers: render stills instead")
+    s.add_argument("--scenes", help="comma-separated prepared scene ids (default: all)")
+    s.add_argument("--start", type=float, default=0.0, help="seconds into the source")
+    s.add_argument("--duration", type=float, help="seconds (default: to the end)")
+    s.add_argument("--height", type=int, default=1080, help="output height; width keeps aspect")
+    s.add_argument("--layout", default="8a16", help="'8' uniform, or '8a16' adaptive 8 -> 16")
+    s.add_argument("--margin", type=float, default=0.04, help="cost gain needed to split")
+    s.add_argument("--sticky", default="0.03", help="re-match threshold (0..1), or 'off'")
+    s.add_argument("--seam-weight", type=float, default=0.1)
+    s.add_argument("--date-weight", type=float, default=0.02)
+    s.add_argument("--audio", help="audio source (default: the extracted video, if present)")
+    s.add_argument("--no-audio", action="store_true")
+    s.add_argument("--no-comparison", action="store_true", help="skip the side-by-side video")
+    s.add_argument("--crf", type=int, default=18, help="x264 quality (lower = better, larger)")
+    s.set_defaults(func=cmd_geomosaic)
 
     s = sub.add_parser("gallery", help="write <dir>/index.html listing every render (previews)")
     s.add_argument("--dir", default="output")

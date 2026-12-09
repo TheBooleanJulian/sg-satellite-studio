@@ -15,6 +15,9 @@ mosaic:   target -> fit (pad/crop/stretch) -> grid cells -> luma patches -> lumi
 animate:  frames.json -> per frame: target -> sticky-cell check -> re-match changed cells only
           -> incremental composition -> raw RGB piped to FFmpeg (x264 + source audio)
           -> animation manifest + side-by-side comparison video -> output/index.html
+geomosaic: frame -> white share / mask / edges (source aspect) -> adaptive 8x8 / 16x16 layout
+          -> land-cover cost vs cached candidate windows -> greedy, non-overlapping on the ground
+          -> seam pass -> sticky cells -> untouched imagery resampled per window -> MP4 + manifest
 ```
 
 | Module | Responsibility |
@@ -32,6 +35,7 @@ animate:  frames.json -> per frame: target -> sticky-cell check -> re-match chan
 | `manifest.py` | Manifest JSON/CSV |
 | `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps, MP4 encoding, comparison video |
 | `animation.py` | `SequenceMatcher` (sticky cells, uniqueness across kept and re-matched cells, flicker metrics), incremental compositor, `render_animation` |
+| `geomosaic.py` | Land-cover geomosaic (`geo-v1`): frame extraction, SCL land cover, cloud puffs, candidate window sets, adaptive layout, assignment, seams, sticky cells, render, manifest |
 | `gallery.py` | Local preview page listing renders |
 | `coverage.py`, `benchmark.py`, `targets.py`, `pipeline.py`, `cli.py` | Inspection, measurement, synthetic targets, orchestration, CLI |
 
@@ -108,6 +112,32 @@ provider-agnostic.
     manifest stores a tile table once (provenance per tile) and, per frame, one tile-table index
     per cell plus metrics, which keeps a full-length manifest around tens of MB.
 
+
+13. **Geomosaic: match land cover, not brightness.** Luminance photomosaics could not keep the
+    silhouette readable at coarse grids, and small grids read as a generic mosaic. The geomosaic
+    engine (`geo-v1`) instead fills black with vegetation and white with built-up land, choosing
+    windows of untouched imagery whose land-cover boundary traces the silhouette's edge. Cost per
+    descriptor point is `(1-t)(u+o) + t(1-u)` (t target white share, u urban, o = 0.5 water +
+    bare), weighted up to 3x near edges; it is linear in the descriptors, so a frame is a few
+    matrix products against all candidates. Land cover is the Sentinel-2 SCL at 20 m: coarse, but
+    a real classification. Imagery is never recoloured.
+14. **Geomosaic layout and stability.** An 8x8 grid (1.8 km windows at native 10 m/px, zooming out
+    to 3.6 km) splits a block into four 16x16 cells only where their mean cost beats the block's
+    by 0.04; between frames a split or merge must beat that by a further 0.01. Windows may not
+    overlap on the ground (exclusion discs of 0.3x the window width). A seam pass re-picks
+    re-matched cells among their 60 best windows to continue neighbours' land cover across shared
+    borders and to prefer neighbours' acquisition dates. Sticky cells keep a window until the
+    mean change of their target white share exceeds 0.03; a re-matched cell's previous window
+    gets a 0.02 discount, so it only moves for a clearly better fit.
+15. **Stricter cloud rule for big windows.** The SCL misses small fair-weather clouds, which show
+    in 2 km windows. Every window must be 300 m from SCL cloud, shadow and nodata; windows 1.5 km
+    or wider must also be 50 m from detected puffs (soft, bluish-white blobs standing above the
+    local mean brightness in vegetated surroundings). Stricter variants (500 m, avoiding SCL
+    "unclassified") kept under a quarter of the big windows and broke dark frames.
+16. **Showcase hosting.** `site/` is a static page served by a Cloudflare Worker with static
+    assets at `sg-satellite-studio.thebooleanjulian.dev`. Renders stay out of git, so it is
+    deployed from a local clone with `wrangler deploy` (not Workers Builds). Published video has no
+    audio: the music is not ours to publish.
 
 ## Dependencies
 

@@ -1,0 +1,173 @@
+"""Land-cover geomosaic on a synthetic scene: classification, layout, uniqueness, stickiness."""
+
+import numpy as np
+import pytest
+from affine import Affine
+from PIL import Image, ImageDraw
+
+from sg_satellite import geomosaic as G
+from sg_satellite.ingestion.base import Quality
+
+SIZE = (160, 120)  # 4:3, like Bad Apple!!
+CFG = G.GeoConfig(
+    height=120,
+    big=2,
+    small=4,
+    rot_step=90,
+    scales=(1.0, 0.5),
+    budget=40_000,
+    clean_m=20,
+    puff_clear_m=50,
+    strict_from_m=1e9,
+    min_land=0.25,
+    topk=30,
+)
+
+
+def _scene(seed: int = 0) -> G.Scene:
+    """5 x 5 km: vegetation in the west, built-up in the east, a diagonal urban corridor."""
+    n = 500
+    yy, xx = np.mgrid[0:n, 0:n]
+    urban = (xx > 250) | (np.abs(xx - yy) < 25)
+    scl = np.where(urban, 5, 4).astype(np.uint8)
+    rng = np.random.default_rng(seed)
+    noise = rng.integers(0, 120, (3, n, n))  # textured, so built-up is not read as bare sand
+    img = np.where(urban, 90, 40)[None].repeat(3, 0) + np.where(urban, noise, noise // 4)
+    img = img.astype(np.uint8)
+    q = np.full((n, n), Quality.CLEAR, np.uint8)
+    land = np.ones((n, n), np.uint8)
+    layers = G.classify(img, scl, q, land, CFG)
+    return G.Scene(
+        f"SYN{seed}", f"2026-01-0{seed + 1}", img, Affine(10, 0, 0, 0, -10, n * 10), layers
+    )
+
+
+@pytest.fixture(scope="module")
+def world():
+    scenes = [_scene(0), _scene(1)]
+    sets = {}
+    for g in (CFG.big, CFG.small):
+        cell = (SIZE[0] // g, SIZE[1] // g)
+        desc = G.desc_size(cell[0])
+        metas, descs = [], []
+        for si, sc in enumerate(scenes):
+            m, d = G.scene_candidates(sc, cell, desc, CFG)
+            metas.append(np.c_[m, np.full(len(m), si)])
+            descs.append(d)
+        sets[g] = G.WindowSet(
+            g, cell, desc, np.concatenate(metas), np.concatenate(descs, 1).astype(np.float32)
+        )
+    return scenes, sets
+
+
+def _frame(x: int) -> Image.Image:
+    """Black frame, white from column ``x`` to the right (a vertical silhouette edge)."""
+    img = Image.new("RGB", SIZE)
+    ImageDraw.Draw(img).rectangle((x, 0, SIZE[0], SIZE[1]), fill=(255, 255, 255))
+    return img
+
+
+def test_output_size_keeps_source_aspect():
+    assert G.output_size((480, 360), 1080) == (1440, 1080)
+    assert G.output_size((1920, 1080), 1080) == (1920, 1080)
+
+
+def test_extract_masks_edges_and_colours():
+    ft = G.extract(_frame(100), SIZE)
+    assert ft.mask[:, 100:].all() and not ft.mask[:, :99].any()
+    assert ft.edges[:, 99:101].all() and not ft.edges[:, :90].any()
+    assert sorted(ft.colours) == [(0, 0, 0), (255, 255, 255)]
+
+
+def test_classify_splits_bare_ground_and_strict_cloud_rule():
+    n = 120
+    rng = np.random.default_rng(0)
+    img = np.full((3, n, n), 200, np.uint8)  # bright and smooth: bare
+    img[:, :, :50] = rng.integers(0, 255, (3, n, 50))  # textured: urban
+    img[:, :, 50:] = np.array([30, 70, 35], np.uint8)[:, None, None]  # forest...
+    img[:, 110:, 50:] = 200  # ...with a bare strip at the bottom
+    yy, xx = np.mgrid[0:n, 0:n]
+    puff = 170 * np.exp(-((xx - 90) ** 2 + (yy - 40) ** 2) / (2 * 4.0**2))  # a small cloud
+    img = np.clip(img + puff[None], 0, 255).astype(np.uint8)
+    scl = np.where(np.arange(n)[None, :] < 50, 5, 4).repeat(n, 0).astype(np.uint8)
+    scl[110:, 50:] = 5
+    q = np.full((n, n), Quality.CLEAR, np.uint8)
+    lc = G.classify(img, scl, q, np.ones((n, n), np.uint8), CFG)
+    assert lc["b"][112:, 60:].mean() > 0.9 and lc["u"][:, :40].mean() > 0.9
+    assert lc["allowed"][40, 90] == 1  # the SCL rule does not see the puff...
+    assert lc["strict"][40, 90] == 0 and lc["strict"][40, 70] == 1  # ...the strict rule does
+
+
+def test_neighbours_across_mixed_sizes():
+    boxes = [(0, 0, 80, 60), (80, 0, 120, 30), (80, 30, 120, 60), (0, 60, 120, 120)]
+    nb = G.neighbours(boxes)
+    assert sorted((j, s) for j, s, _, _ in nb[0]) == [(1, "right"), (2, "right"), (3, "bottom")]
+    assert (0, "left", "right", (0, 30)) in nb[1]
+    assert (3, "bottom", "top", (80, 120)) in nb[2]
+
+
+def test_matcher_draws_the_edge_with_real_land_cover(world):
+    scenes, sets = world
+    ft = G.extract(_frame(70), SIZE)
+    res = G.GeoMatcher(scenes, sets, CFG, SIZE).step(ft)
+    comp = G.GeoCompositor(scenes, sets, CFG, SIZE)
+    comp.render(res.cells)
+    score = G.agreement(comp.urban, ft.mask)
+    assert score["pixel_agreement"] > 0.85, score
+    # every pixel is covered by exactly one cell
+    cover = np.zeros(SIZE[::-1], int)
+    for c in res.cells:
+        cover[c.box[1] : c.box[3], c.box[0] : c.box[2]] += 1
+    assert (cover == 1).all()
+
+
+def test_windows_never_overlap_on_the_ground(world):
+    scenes, sets = world
+    res = G.GeoMatcher(scenes, sets, CFG, SIZE).step(G.extract(_frame(70), SIZE))
+    discs = [
+        (*sets[c.grid].meta[c.cand, :2], sets[c.grid].radius(c.cand, CFG.gsd)) for c in res.cells
+    ]
+    for i, (x, y, r) in enumerate(discs):
+        for x2, y2, r2 in discs[i + 1 :]:
+            assert (x - x2) ** 2 + (y - y2) ** 2 >= (r + r2) ** 2 - 1e-6
+
+
+def test_sticky_cells_hold_until_the_target_moves(world):
+    scenes, sets = world
+    m = G.GeoMatcher(scenes, sets, CFG, SIZE)
+    first = m.step(G.extract(_frame(70), SIZE))
+    assert first.metrics["rematched_cells"] == first.metrics["tiles"]
+    before = {c.box: c.cand for c in first.cells}
+
+    same = m.step(G.extract(_frame(70), SIZE))
+    assert same.metrics["rematched_cells"] == 0 and same.changed == []
+    assert {c.box: c.cand for c in same.cells} == before
+
+    moved = m.step(G.extract(_frame(20), SIZE))
+    assert moved.metrics["rematched_cells"] > 0
+    # the right half stays white in both frames, so its cells keep their windows
+    right = [c for c in moved.cells if c.box[0] >= 80]
+    assert right and all(before.get(c.box) == c.cand for c in right)
+
+
+def test_uniform_layout_without_small_grid(world):
+    scenes, sets = world
+    cfg = G.GeoConfig(**{**G.config_record(CFG), "small": None, "scales": CFG.scales})
+    res = G.GeoMatcher(scenes, {CFG.big: sets[CFG.big]}, cfg, SIZE).step(
+        G.extract(_frame(70), SIZE)
+    )
+    assert res.metrics["tiles"] == 4 and res.metrics["big_tiles"] == 4
+
+
+def test_cloud_puffs_find_soft_blobs_over_forest_not_paths():
+    n = 200
+    img = np.zeros((3, n, n), np.float32)
+    img[:] = np.array([30, 70, 35])[:, None, None]  # dark forest green
+    yy, xx = np.mgrid[0:n, 0:n]
+    blob = np.exp(-((xx - 60) ** 2 + (yy - 60) ** 2) / (2 * 6.0**2))
+    img += 170 * blob[None]  # soft white puff
+    img[:, 150, :] = np.array([200, 170, 120])[:, None]  # 1 px sandy path
+    img[:, 120:126, 100:180] = np.array([190, 160, 110])[:, None, None]  # 6 px tan road
+    puffs = G.cloud_puffs(np.clip(img, 0, 255).astype(np.uint8))
+    assert puffs[55:66, 55:66].mean() > 0.5
+    assert not puffs[140:160].any() and not puffs[115:130, 100:180].any()

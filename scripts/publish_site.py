@@ -1,15 +1,15 @@
-"""Copy a geomosaic render into site/public/media/ for the showcase Worker.
+"""Publish a geomosaic render to the showcase Worker: videos to R2, the rest to site/public/media/.
 
     python scripts/publish_site.py output/geo/clip.mp4 --stills output/geo/stills
     cd site && npx wrangler deploy
 
-A geomosaic that changes every window every frame needs a high bitrate, and Workers static
-assets cap each file at 25 MiB. So each video (the monitor version and the clean mosaic) is
-encoded once at full quality as a *fragmented* MP4 with audio and cut into byte parts under
-20 MiB; the page appends the parts to a MediaSource (ManagedMediaSource on iOS), no library.
-A smaller single-file MP4 that fits the limit is the fallback for browsers without either.
-Stills are the ``*_strip.jpg`` files written by ``sgs geomosaic --stills``.
-Nothing here is committed: site/public/media/ is git-ignored.
+A geomosaic that changes every window every frame needs a high bitrate, far above the 25 MiB
+per-file limit of Workers static assets. So each video (the monitor version and the clean
+mosaic) is encoded once at full quality as a progressive (faststart) MP4 with audio and
+uploaded to the R2 bucket ``sg-satellite-studio-media`` with ``wrangler r2 object put``; the
+Worker serves ``/media/*.mp4`` from R2 with byte ranges, so the page uses a plain <video>.
+Posters, stills and summary.json stay static assets. Nothing here is committed:
+site/public/media/ is git-ignored. ``--no-upload`` encodes without uploading.
 """
 
 from __future__ import annotations
@@ -20,64 +20,45 @@ import shutil
 import subprocess
 from pathlib import Path
 
-LIMIT = 24 * 1024 * 1024  # under the 25 MiB per-file asset limit, with headroom
-PART = 20 * 1024 * 1024
-SITE_MEDIA = Path(__file__).resolve().parent.parent / "site" / "public" / "media"
-PROFILES = {"High": "64", "Main": "4d", "Constrained Baseline": "42", "Baseline": "42"}
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "site"
+SITE_MEDIA = SITE / "public" / "media"
+BUCKET = "sg-satellite-studio-media"
+WRANGLER_MAX = 300 * 1024 * 1024  # `wrangler r2 object put` upload limit
 
 
-def _ffmpeg(src: Path, dst: Path, crf: int, extra: list[str]) -> Path:
+def encode(src: Path, dst: Path, crf: int) -> Path:
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-c:v", "libx264", "-crf", str(crf),
          "-preset", "slow", "-pix_fmt", "yuv420p", "-g", "60", "-c:a", "aac", "-b:a", "160k",
-         *extra, str(dst)],
+         "-movflags", "+faststart", str(dst)],
         check=True,
     )  # fmt: skip
     return dst
 
 
-def mime(path: Path) -> str:
-    """MediaSource type string, e.g. video/mp4; codecs="avc1.640028, mp4a.40.2"."""
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=profile,level", "-of", "json", str(path)],
-        check=True, capture_output=True, text=True,
-    ).stdout  # fmt: skip
-    s = json.loads(out)["streams"][0]
-    codec = f"avc1.{PROFILES.get(s['profile'], '64')}00{int(s['level']):02x}"
-    return f'video/mp4; codecs="{codec}, mp4a.40.2"'
+def upload(path: Path, key: str) -> None:
+    if path.stat().st_size > WRANGLER_MAX:
+        raise SystemExit(f"{path} is over wrangler's 300 MB upload limit; raise --crf")
+    subprocess.run(
+        f'npx --yes wrangler@4 r2 object put "{BUCKET}/{key}" --file="{path}" '
+        "--content-type=video/mp4 --remote",
+        shell=True,  # npx is a .cmd on Windows
+        cwd=SITE,
+        check=True,
+    )
 
 
-def publish_video(src: Path, name: str, crf: int) -> dict:
-    """Full-quality fragmented parts plus a size-limited progressive fallback."""
-    for old in SITE_MEDIA.glob(f"{name}.*"):
+def publish_video(src: Path, name: str, crf: int, work: Path, send: bool) -> dict:
+    """Full-quality MP4 with audio, uploaded to R2 as media/<name>.mp4."""
+    for old in SITE_MEDIA.glob(f"{name}.*"):  # earlier static-asset versions (parts, fallback)
         old.unlink()
-    frag = _ffmpeg(
-        src,
-        SITE_MEDIA / f"{name}.frag.mp4",
-        crf,
-        ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"],
-    )
-    data = frag.read_bytes()
-    parts = []
-    for i in range(0, len(data), PART):
-        part = SITE_MEDIA / f"{name}.part{i // PART}.m4s"
-        part.write_bytes(data[i : i + PART])
-        parts.append(part.name)
-    spec = {"mime": mime(frag), "parts": parts, "bytes": len(data)}
-    frag.unlink()
-    fb_crf = crf + 4
-    while True:
-        fb = _ffmpeg(src, SITE_MEDIA / f"{name}.mp4", fb_crf, ["-movflags", "+faststart"])
-        if fb.stat().st_size <= LIMIT:
-            break
-        fb_crf += 2
-    spec["fallback"] = fb.name
-    print(
-        f"{name}: {len(data) / 2**20:.1f} MiB in {len(parts)} parts (crf {crf}); "
-        f"fallback crf {fb_crf}, {fb.stat().st_size / 2**20:.1f} MiB"
-    )
-    return spec
+    out = encode(src, work / f"{name}.mp4", crf)
+    key = f"{name}.mp4"
+    if send:
+        upload(out, key)
+    print(f"{name}: {out.stat().st_size / 2**20:.1f} MiB (crf {crf})" + (" → R2" if send else ""))
+    return {"file": key, "bytes": out.stat().st_size}
 
 
 def main() -> int:
@@ -85,19 +66,23 @@ def main() -> int:
     p.add_argument("clip", type=Path, help="geomosaic .mp4 written by `sgs geomosaic`")
     p.add_argument("--stills", type=Path, help="directory written by `sgs geomosaic --stills`")
     p.add_argument("--crf", type=int, default=21)
+    p.add_argument("--no-upload", action="store_true", help="encode only, skip the R2 upload")
     args = p.parse_args()
 
     SITE_MEDIA.mkdir(parents=True, exist_ok=True)
     stem = args.clip.with_suffix("")
+    work = args.clip.parent / "publish"
+    work.mkdir(exist_ok=True)
     manifest = json.loads(stem.with_name(stem.name + ".manifest.json").read_text())
+    send = not args.no_upload
     videos = {}
     monitor = stem.with_name(stem.name + ".monitor.mp4")
     if monitor.exists():
-        videos["monitor"] = publish_video(monitor, "monitor", args.crf)
+        videos["monitor"] = publish_video(monitor, "monitor", args.crf, work, send)
         shutil.copyfile(stem.with_name(stem.name + ".monitor.jpg"), SITE_MEDIA / "poster.jpg")
     else:
         shutil.copyfile(args.clip.with_suffix(".poster.jpg"), SITE_MEDIA / "poster.jpg")
-    videos["clean"] = publish_video(args.clip, "clean", args.crf)
+    videos["clean"] = publish_video(args.clip, "clean", args.crf, work, send)
     shutil.copyfile(args.clip.with_suffix(".poster.jpg"), SITE_MEDIA / "poster-clean.jpg")
 
     s = manifest["summary"]

@@ -240,13 +240,22 @@ def test_monitor_frame_has_panel_and_featured_window(world):
     ft = G.extract(_frame(70), SIZE)
     res = G.GeoMatcher(scenes, sets, CFG, SIZE).step(ft)
     comp = G.GeoCompositor(scenes, sets, CFG, SIZE)
-    img = comp.render(res.cells)
+    img = comp.render(res.cells, cover=True)
     metrics = {**res.metrics, **G.agreement(comp.urban, ft.mask), "carried_over": 0}
     mon = Monitor(scenes, sets, CFG, PlaceNamer(_areas()), shapely.box(0, 0, 5000, 5000))
-    fi = FrameInfo(7, 100, 233, ft.canvas, ft.mask, comp.urban, res.cells, metrics, len(res.cells))
+    fi = FrameInfo(
+        7, 100, 233, ft.canvas, ft.mask, comp.urban, res.cells, metrics, len(res.cells), comp.cover
+    )
     out = mon.compose(img, fi)
     assert out.size == (SIZE[0] + panel_width(SIZE[1]), SIZE[1])  # panel scaled to fit
-    feat = mon.featured(res.cells)
+    assert len(mon.recent) == 1  # the featured place is remembered
+    # featured = a big window the silhouette's edge runs through, not a uniform one
     area = [(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]) for c in res.cells]
-    assert area[feat] == max(area)
+    big = [i for i, a in enumerate(area) if a == max(area)]
+    pick = big[-1]
+    urban = np.zeros_like(comp.urban)
+    x0, y0, x1, y1 = res.cells[pick].box
+    urban[y0:y1, x0 : (x0 + x1) // 2] = True
+    fi.urban, fi.mask, fi.cover = urban, urban.astype(np.float32), None
+    assert mon.featured(fi) == pick
     assert mon.heat.sum() == len(res.cells)  # every window lands on the map

@@ -8,15 +8,20 @@
   their ground for one frame). `--carryover` brings back sticky cells.
 - Monitor video `<stem>.monitor.mp4` (1920×1080, with audio): the mosaic with each window's
   place name (URA planning area) as a faint corner label, plus a data and map panel. The panel
-  shows frame and time, original vs land cover with misses, match, a Singapore map of this
+  shows frame and time, the original beside the land cover the windows show (vegetation,
+  built-up, water, bare ground, with a legend), match, a Singapore map of this
   frame's windows and all places so far, and a featured window (place, coordinates, capture
   date, view width, rotation, zoom, satellite, scene cloud, local map). It also shows the
   frame's dates, view sizes, built-up vs white shares, carry-over count and credits.
+  The featured window is a big one the silhouette's outline crosses, with mixed land cover and
+  little water, and not a planning area featured in the last 15 frames, so it is no longer
+  almost always a water-catchment forest block. It is marked on the panel map only, not on
+  the mosaic.
 - Manifest window rows carry `place`; frames carry `carried_over`.
 - Brand fonts vendored under `sg_satellite/assets/fonts/` (SIL OFL 1.1).
-- Showcase: the monitor and clean videos with audio. Each is cut into parts under the
-  25 MiB asset limit and played through MediaSource (ManagedMediaSource on iOS), with a smaller
-  single-file fallback. Full credits are on the page.
+- Showcase: the monitor and clean videos at full quality with audio, stored in the R2 bucket
+  `sg-satellite-studio-media` and served by the Worker with byte ranges to a plain `<video>`.
+  `publish_site.py` uploads them with `wrangler r2 object put`. Full credits are on the page.
 
 ### Added (geo-v1, 2026-12-09)
 - `geomosaic`: a land-cover engine that draws the animation with real Singapore edges. Black

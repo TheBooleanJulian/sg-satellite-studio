@@ -139,11 +139,12 @@ provider-agnostic.
     assets at `sg-satellite-studio.thebooleanjulian.dev`. Renders stay out of git, so it is
     deployed from a local clone with `wrangler deploy` (not Workers Builds). A video with new
     windows every frame needs about 5–6 MiB/s for clean satellite texture, over the 25 MiB
-    per-asset limit for 10 s. So each video is a fragmented MP4 cut into parts under 20 MiB.
-    The page appends the parts to a MediaSource (ManagedMediaSource on iOS), with no library.
-    A smaller single-file MP4 is the fallback. The Worker runs only for `/media/*` and answers
-    byte-range requests via the Cache API, because static assets reply to `Range` with a full
-    200. R2 would avoid the parts; it was not set up (a new resource needs Julian's go-ahead).
+    per-asset limit for 10 s. So the videos live in the R2 bucket `sg-satellite-studio-media`
+    (binding `MEDIA`, approved by Julian 2026-12-10) as full-quality faststart MP4s, and the
+    page plays them with a plain `<video>`. The Worker runs only for `/media/*`: `.mp4` comes
+    from R2, which answers byte ranges natively (206); other media files are static assets,
+    whose `Range` requests go through the Cache API because static assets reply with a full
+    200. (Before R2, each video was a fragmented MP4 in 20 MiB parts fed to MediaSource.)
 17. **No carry-over.** By default a geomosaic video shows new places every frame. Before
     matching, the previous frame's windows become ghost discs in the ground-occupancy index, so
     no cell can take a window that overlaps ground shown in the previous frame; then every cell
@@ -152,8 +153,12 @@ provider-agnostic.
 18. **Monitor.** `monitor.py` draws the labelled mosaic plus a 480 px panel at 1080 px (scaled
     for other heights) with Pillow and the vendored brand fonts. Place names are URA planning
     areas: the area containing the window centre, or "Off <nearest area>" at sea. The featured
-    window is the frame's largest, lowest cost first. Labels and panel sit on top of the
-    imagery; window pixels themselves are never changed.
+    window scores size + how mixed the silhouette is inside it + how mixed its built-up land
+    is − its water share, minus a penalty for a planning area featured in the last 15 frames.
+    (Picking simply the largest, lowest-cost window chose a uniform forest block in the water
+    catchments almost every frame.) It is marked only on the panel map. The land-cover
+    thumbnail shows the class colours of the windows (vegetation, built-up, water, bare
+    ground). Labels and panel sit on top of the imagery; window pixels are never changed.
 
 ## Dependencies
 

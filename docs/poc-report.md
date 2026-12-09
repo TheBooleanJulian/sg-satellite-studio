@@ -339,12 +339,12 @@ every window new each frame and none on the previous frame's ground:
 
 The silhouette still reads clearly; fit drops a little because each frame's best windows are
 blocked in the next. The monitor video is 1920×1080 with audio. The web encode needs about
-6 MiB/s, so it is published in 20 MiB parts played through MediaSource.
+6 MiB/s, so the videos are served from R2 with byte ranges.
 
 ## 9. Recommended next steps
 
 1. Full-length render (about 21 h at the no-carry-over pace, 3.5 h with sticky cells); a
-   full-length web version would need R2 (several GB) rather than static assets.
+   the R2 bucket can hold the full-length web version (several GB).
 2. Seams: colour-match is off the table (no tone change), so prefer same-date neighbours more
    strongly or add more clear scenes so same-date windows exist for more shapes.
 3. Extend the puff detector to urban surroundings for small windows.

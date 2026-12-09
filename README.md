@@ -120,8 +120,9 @@ Only fetch and process videos you have the right to use. Fetched media stays in 
 `data/` folder.
 
 **Showcase site:** `python scripts/publish_site.py output/geo/clip.mp4 --stills output/geo/stills`
-encodes the monitor and clean videos with audio, cut into parts under the 25 MiB asset limit,
-into `site/public/media/`; then `cd site && npx wrangler deploy`.
+encodes the monitor and clean videos with audio and uploads them to the R2 bucket
+`sg-satellite-studio-media` (needs `wrangler login`), and copies posters, stills and
+`summary.json` into `site/public/media/`; then `cd site && npx wrangler deploy`.
 
 ## Configuration
 

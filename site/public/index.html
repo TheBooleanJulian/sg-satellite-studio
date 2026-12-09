@@ -143,10 +143,10 @@
   <h2>What the monitor shows</h2>
   <ul class="monitor-list">
     <li>Frame number and time in the original video</li>
-    <li>The original silhouette beside the land cover of the chosen windows, with misses marked</li>
+    <li>The original silhouette beside what the satellite mapped in the chosen windows: vegetation, built-up, water and bare ground</li>
     <li>Match: the share of pixels where built-up land falls on white and greenery on black</li>
     <li>A map of Singapore with every window in the frame, and every place used so far</li>
-    <li>The featured (largest) window: place, coordinates, capture date, view width, rotation, zoom, satellite and scene cloud cover, and a local map</li>
+    <li>The featured window (a big one the silhouette's edge runs through, a different place each time): place, coordinates, capture date, view width, rotation, zoom, satellite and scene cloud cover, and a local map</li>
     <li>The frame's window count, dates, view sizes and built-up vs white shares</li>
   </ul>
 
@@ -195,29 +195,11 @@
   syncTheme();
 
   var player = document.getElementById("player"), stage = document.getElementById("stage");
-  var soundBtn = document.getElementById("sound"), videos = null, loadId = 0;
+  var soundBtn = document.getElementById("sound"), videos = null;
 
-  // Videos come in parts under the 25 MiB asset limit; append them to a MediaSource
-  // (ManagedMediaSource on iOS). Browsers with neither get the smaller single-file version.
+  // Full-quality MP4s live in R2; the Worker serves them with byte ranges.
   function load(spec, at) {
-    var id = ++loadId;
-    var MS = window.ManagedMediaSource || window.MediaSource;
-    if (!MS || !MS.isTypeSupported(spec.mime)) { player.src = "media/" + spec.fallback; seek(at); return; }
-    var ms = new MS();
-    player.disableRemotePlayback = true;
-    player.src = URL.createObjectURL(ms);
-    ms.addEventListener("sourceopen", function () {
-      var sb = ms.addSourceBuffer(spec.mime), i = 0;
-      function next() {
-        if (id !== loadId) return;
-        if (i >= spec.parts.length) { if (ms.readyState === "open") ms.endOfStream(); return; }
-        fetch("media/" + spec.parts[i++]).then(function (r) { return r.arrayBuffer(); })
-          .then(function (buf) { if (id === loadId) sb.appendBuffer(buf); })
-          .catch(function () { player.src = "media/" + spec.fallback; });
-      }
-      sb.addEventListener("updateend", next);
-      next();
-    }, { once: true });
+    player.src = "media/" + spec.file;
     seek(at);
   }
   function seek(at) {

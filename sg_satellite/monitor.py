@@ -1,7 +1,7 @@
 """Data and map monitors for geomosaic videos (Julian Unified UI).
 
 The monitor frame is the mosaic (left, source aspect) plus a 480 px panel: frame counter and
-time, original vs land-cover thumbnails with mismatches marked, match score, a Singapore map
+time, the original beside the land cover the windows actually show, match score, a Singapore map
 with this frame's windows and every place used so far, a featured window (place name,
 coordinates, capture date, view width, rotation, zoom, source and cloud) with a local map, the
 frame's dates and window counts, and the credits.
@@ -40,6 +40,15 @@ CYAN = (0, 229, 255)
 CYAN_INK = (25, 230, 255)
 MAGENTA = (255, 43, 214)
 MAGENTA_INK = (255, 107, 226)
+
+# land-cover classes as drawn in the thumbnail (same colours as geomosaic.COVER_COLOURS)
+COVER_LEGEND = (
+    ("vegetation", (20, 90, 40)),
+    ("built-up", (235, 235, 235)),
+    ("water", (40, 80, 160)),
+    ("bare ground", (220, 190, 120)),
+)
+FEATURE_MEMORY = 15  # frames before a featured planning area may be featured again
 
 CREDITS = (
     "Imagery: contains modified Copernicus Sentinel data {years} (ESA; Earth Search, AWS)",
@@ -118,16 +127,6 @@ def _fit(d: ImageDraw.ImageDraw, text: str, f, width: int) -> str:
     return text.rstrip() + "…"
 
 
-def corner_brackets(img: Image.Image, box, colour=MAGENTA, n: int = 14, w: int = 2) -> None:
-    """Mark the featured tile with corner brackets (outside the imagery's content)."""
-    d = ImageDraw.Draw(img)
-    x0, y0, x1, y1 = box
-    x1, y1 = x1 - 1, y1 - 1
-    for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
-        d.line([(cx, cy), (cx + sx * n, cy)], fill=colour, width=w)
-        d.line([(cx, cy), (cx, cy + sy * n)], fill=colour, width=w)
-
-
 @dataclass
 class FrameInfo:
     frame: int
@@ -139,6 +138,7 @@ class FrameInfo:
     cells: list  # geomosaic.Cell
     metrics: dict
     places_so_far: int
+    cover: np.ndarray | None = None  # land-cover class colours of the render (H, W, 3)
 
 
 class Monitor:
@@ -163,6 +163,7 @@ class Monitor:
             "tiny": font("sans", 9, "Regular"),
         }
         self._init_map(coverage_svy21)
+        self.recent: list[str] = []  # planning areas featured in the last frames
 
     # -- map -----------------------------------------------------------------------------------
     def _init_map(self, cov) -> None:
@@ -195,10 +196,30 @@ class Monitor:
         gw, gh = pw * self.cfg.gsd / scale, ph * self.cfg.gsd / scale
         return cx, cy, gw, gh, rot, scale, int(si)
 
-    def featured(self, cells) -> int:
-        """The frame's largest window, lowest cost first among equals."""
-        area = [(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]) for c in cells]
-        return min(range(len(cells)), key=lambda i: (-area[i], cells[i].cost, cells[i].box))
+    def featured(self, fi: FrameInfo, recent=()) -> int:
+        """The window most worth a close look: a big one where the silhouette's edge runs through it.
+
+        Score = size (big blocks over split ones) + how much of the silhouette's outline
+        crosses it + how mixed its built-up land is (a window that is all forest or all town
+        shows no edge) - its water share - a penalty if its planning area was featured in the
+        last FEATURE_MEMORY frames. Lowest cost breaks ties.
+        """
+        cells = fi.cells
+        area = np.array([(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]) for c in cells], float)
+        water = np.array(COVER_LEGEND[2][1], np.uint8)
+        scores = []
+        for i, c in enumerate(cells):
+            x0, y0, x1, y1 = c.box
+            u = float(fi.urban[y0:y1, x0:x1].mean())
+            m = float(fi.mask[y0:y1, x0:x1].mean())
+            wet = 0.0
+            if fi.cover is not None:
+                wet = float((fi.cover[y0:y1, x0:x1] == water).all(-1).mean())
+            name = self.namer.name(*self.sets[c.grid].meta[c.cand, :2])
+            mix = 2 * min(m, 1 - m) + 2 * min(u, 1 - u)
+            score = area[i] / area.max() + mix - wet - (0.8 if name in recent else 0)
+            scores.append((-score, c.cost, c.box))
+        return min(range(len(cells)), key=lambda i: scores[i])
 
     # -- panel ---------------------------------------------------------------------------------
     def panel(self, fi: FrameInfo, feat: int) -> Image.Image:
@@ -221,30 +242,22 @@ class Monitor:
         # original vs land cover
         tw, th = 216, 162
         self._label(d, PAD, 60, "ORIGINAL")
-        self._label(d, PAD + tw + 12, 60, "LAND COVER")
-        d.text((PANEL_W - PAD, 59), "■ miss", font=f["mono_s"], fill=MAGENTA_INK, anchor="ra")
+        self._label(d, PAD + tw + 12, 60, "LAND COVER SHOWN")
         orig = fi.canvas.convert("L").resize((tw, th), Image.Resampling.BOX).convert("RGB")
-
-        # built-up share per thumbnail pixel; a miss is where it disagrees with the source by
-        # more than half (pixel-level classification noise is averaged out first)
-        def small(a):
-            return (
-                np.asarray(
-                    Image.fromarray((a * 255).astype(np.uint8)).resize(
-                        (tw, th), Image.Resampling.BOX
-                    )
-                ).astype(np.float32)
-                / 255
-            )
-
-        u, w = small(fi.urban), small(fi.mask)
-        lc_rgb = np.repeat((u * 255).astype(np.uint8)[..., None], 3, -1)
-        lc_rgb[np.abs(u - w) > 0.5] = MAGENTA
-        lc_img = Image.fromarray(lc_rgb)
+        if fi.cover is not None:  # the class of every pixel the windows show
+            lc_img = Image.fromarray(fi.cover).resize((tw, th), Image.Resampling.BOX)
+        else:  # built-up only
+            lc_img = Image.fromarray((fi.urban * 235).astype(np.uint8)).convert("RGB")
+            lc_img = lc_img.resize((tw, th), Image.Resampling.BOX)
         p.paste(orig, (PAD, 76))
         p.paste(lc_img, (PAD + tw + 12, 76))
         for x in (PAD, PAD + tw + 12):
             d.rectangle([x - 1, 75, x + tw, 76 + th], outline=LINE)
+        lx = PAD + tw + 12
+        for name, col in COVER_LEGEND:
+            d.rectangle([lx, 243, lx + 6, 249], fill=col, outline=LINE)
+            d.text((lx + 9, 240), name, font=f["tiny"], fill=MUTED)
+            lx += 9 + d.textlength(name, font=f["tiny"]) + 9
         # match
         m = fi.metrics
         self._label(d, PAD, 252, "MATCH")
@@ -436,10 +449,10 @@ class Monitor:
 
     def compose(self, frame: np.ndarray, fi: FrameInfo) -> Image.Image:
         """Full monitor frame: labelled mosaic + panel."""
-        feat = self.featured(fi.cells)
+        feat = self.featured(fi, self.recent)
         labels = [(c.box, self.namer.name(*self.sets[c.grid].meta[c.cand, :2])) for c in fi.cells]
+        self.recent = (self.recent + [labels[feat][1]])[-FEATURE_MEMORY:]
         mosaic = label_tiles(frame, labels)
-        corner_brackets(mosaic, fi.cells[feat].box)
         panel = self.panel(fi, feat)
         if mosaic.height != panel.height:  # the panel is laid out at 1080 px; scale to fit
             panel = panel.resize(

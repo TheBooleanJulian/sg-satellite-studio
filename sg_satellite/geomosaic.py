@@ -884,7 +884,7 @@ def render_geomosaic(
         for k, fr in enumerate(frames):
             ft = extract(Image.open(frames_dir / fr["file"]), size)
             res = matcher.step(ft)
-            img = comp.render(res.cells)
+            img = comp.render(res.cells, cover=mon is not None)
             enc.stdin.write(img.tobytes())
             metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
             now_boxes = {c.box: (c.grid, c.cand) for c in res.cells}
@@ -894,7 +894,7 @@ def render_geomosaic(
             if mon:
                 fi = FrameInfo(
                     fr["frame"], len(record["frames"]), fr["timestamp_ms"], ft.canvas, ft.mask,
-                    comp.urban, res.cells, metrics, len(table.rows),
+                    comp.urban, res.cells, metrics, len(table.rows), comp.cover,
                 )  # fmt: skip
                 mimg = mon.compose(img, fi)
                 menc.stdin.write(mimg.tobytes())

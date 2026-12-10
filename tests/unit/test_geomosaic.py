@@ -254,6 +254,18 @@ def test_drift_pans_kept_windows_then_replaces_them(world):
     assert G.agreement(comp2.urban, ft.mask)["pixel_agreement"] > 0.8
 
 
+def test_drift_never_repeats_a_frame_even_when_cells_rematch(world):
+    scenes, sets = world
+    cfg = _cfg(motion="drift", sticky=0.0)  # every cell is re-matched every frame
+    m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+    last: dict = {}
+    for x in (70, 71, 72, 73, 74, 75):
+        res = m.step(G.extract(_frame(x), SIZE))
+        now = {c.box: (c.grid, c.cand, c.shift) for c in res.cells}
+        assert not [b for b, w in now.items() if last.get(b) == w]  # no identical cell
+        last = now
+
+
 # -- monitor ---------------------------------------------------------------------------------------
 def _areas():
     """Two synthetic planning areas over the synthetic scene (west and east halves)."""

@@ -87,6 +87,7 @@ class GeoConfig:
     coarse: tuple[int, ...] = ()  # coarser grids above ``big`` that may merge, e.g. (1, 2, 4)
     margin: float = 0.04  # split when the small cells' mean cost beats the big cell's by this
     hysteresis: float = 0.01  # a split/merge must beat the margin by this to flip over time
+    uniform_max_cost: float = 0.08  # an all-black or all-white cell stays whole up to this cost
     rot_step: float = 22.5
     scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
     budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
@@ -552,7 +553,8 @@ class GeoMatcher:
 
     def _layout(self, key, first: bool) -> tuple[float, list]:
         """(cost, active cells) of the best layout under ``key``."""
-        own = float(self.costs[key][1][0])
+        _, val, t, e = self.costs[key]
+        own = float(val[0])
         if key[0] == self.levels[-1]:
             return own, [key]
         parts = [self._layout(k, first) for k in self.kids(key)]
@@ -560,7 +562,10 @@ class GeoMatcher:
         was = self.split.get(key, False)
         cfg = self.cfg
         edge = cfg.margin if first else cfg.margin + (-cfg.hysteresis if was else cfg.hysteresis)
-        now = own - below > edge
+        # an all-black or all-white cell has no edge to draw: one big window reads better than
+        # many small ones, as long as it is nearly all the right land cover
+        uniform = (t.max() < 0.02 or t.min() > 0.98) and e.max() == 0
+        now = own - below > edge and not (uniform and own <= cfg.uniform_max_cost)
         self.split[key] = now
         return (below, [k for p in parts for k in p[1]]) if now else (own, [key])
 
@@ -620,6 +625,7 @@ class GeoMatcher:
             ):
                 todo[key] = (*self.costs[key][:2], t, e)
         prev = {key: self.cells[key].cand for key in todo if key in self.cells}
+        olds = {key: (self.cells[key].born, self.cells[key].expire) for key in prev}
         for key in todo:
             self._release(key)
         self._assign(todo, prev)
@@ -628,10 +634,15 @@ class GeoMatcher:
         for key in ghosts:
             self.occ.remove(key)
         for key, cell in self.cells.items():
-            if key in todo:
+            # re-matched to the same window before its life ran out: keep panning (restarting
+            # could repeat the previous frame's pixels)
+            same = drift and key in olds and before[key] == cell.cand and self.frame < olds[key][1]
+            if key in todo and not same:
                 cell.born, cell.shift = self.frame, (0.0, 0.0)
                 cell.expire = self.frame + self._life(key, cell) if drift else 0
             elif drift:
+                if key in todo:
+                    cell.born, cell.expire = olds[key]
                 cell.shift = ((self.frame - cell.born) * cfg.drift_px, 0.0)
         changed = [
             self.cells[key].box for key in todo if before.get(key, -1) != self.cells[key].cand

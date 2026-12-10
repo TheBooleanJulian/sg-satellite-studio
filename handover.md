@@ -7,7 +7,10 @@ is live at https://sg-satellite-studio.thebooleanjulian.dev, with its videos in 
 [docs/architecture.md](docs/architecture.md).
 
 ## Julian's next steps
-- [ ] Judge the next render (improvements below), then decide which local files to delete
+- [ ] Watch the v2 previews: `output/geo/v2/open.monitor.mp4` (0:00, the black opening) and
+      `output/geo/v2/clip30.monitor.mp4` (0:30, same span as the old live clip)
+- [ ] Judge the v2 full render (`output/geo/full2/`, ~4 h, started 2026-12-11), then say whether
+      to publish it to R2; then decide which local files to delete
 - [ ] Delete the stale window-set caches (see "Disk") whenever convenient
 - [ ] Merge PR #5 into `dev` once the render is satisfactory
 
@@ -44,6 +47,19 @@ cd site && npx wrangler deploy
 3. **Too many tiles in uniform frames.** A uniform black or white frame is still cut into 64+
    badly matched windows. A few big windows of one land cover (down to one window for the
    whole frame) would read better.
+
+## v2 engine (2026-12-11): fixes for the three problems
+- **Flicker:** motion `drift` (default). A window stays while its target holds and pans 1 px a
+  frame; it is replaced when the silhouette moves there or after a staggered 300 m pan, and its
+  own cell is penalised for taking it again. No two frames are identical (carry-over 0), and
+  only ~30–50 windows change per frame instead of all ~120.
+- **Blue water:** land cover lc-5 splits water. Dark green water still counts as black (cost
+  0.2); bright blue water counts as wrong for black.
+- **Too many tiles:** quadtree layout over 1, 2, 4, 8, 16 cells per side. An all-black or
+  all-white cell stays whole while its best window is at most 8% wrong. The black opening is
+  now 4 big forest windows (no clean 14 km window is pure forest: the best is 19% wrong).
+- Previews: 0:00 → 0.910 agreement, 0:30 → 0.899; ~2 s per frame (cached costs), so the full
+  length is one ~4 h process with no segment joins.
 
 ## Local files (all git-ignored)
 

@@ -552,10 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument(
         "--motion",
-        choices=("drift", "sticky", "fresh"),
-        default="drift",
-        help="drift (default): kept windows pan slowly, new ones when the target moves; "
-        "sticky: kept windows stand still; fresh: new windows everywhere every frame",
+        choices=("hop", "sticky", "fresh"),
+        default="hop",
+        help="hop (default): every cell changes every frame, preferring its neighbours' last "
+        "windows and look-alikes; sticky: windows stay until the target moves; fresh: all-new "
+        "windows every frame, none on the previous frame's ground",
     )
     s.add_argument(
         "--sticky", default="0.03", help="with --carryover: re-match threshold, or 'off'"

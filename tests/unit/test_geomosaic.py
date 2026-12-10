@@ -230,40 +230,32 @@ def test_quadtree_keeps_a_uniform_frame_whole_and_splits_at_edges(world):
     assert G.agreement(comp.urban, edge.mask)["pixel_agreement"] > 0.85
 
 
-def test_drift_pans_kept_windows_then_replaces_them(world):
+def test_hop_changes_every_cell_never_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
-    cfg = _cfg(motion="drift", drift_frames=(5, 5), repeat_penalty=1.0)  # life 3-5
+    cfg = _cfg(motion="hop", hop_memory=4)
     m = G.GeoMatcher(scenes, sets, cfg, SIZE)
     ft = G.extract(_frame(70), SIZE)
-    comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
-    first = m.step(ft)
-    start = {c.box: c.cand for c in first.cells}
-    prev = comp.render(first.cells).copy()
-    nxt = m.step(ft)  # same target: same windows, panned one pixel, so every box changes
-    assert {c.box: c.cand for c in nxt.cells} == start
-    assert all(c.shift == (1.0, 0.0) for c in nxt.cells)
-    img = comp.render(nxt.cells)
-    for c in nxt.cells:
-        x0, y0, x1, y1 = c.box
-        assert (img[y0:y1, x0:x1] != prev[y0:y1, x0:x1]).any()
-    for _ in range(4):  # life is at most 5 frames: every cell has taken a new window
-        last = m.step(ft)
-    assert all(start[c.box] != c.cand for c in last.cells if c.box in start)
-    comp2 = G.GeoCompositor(scenes, sets, cfg, SIZE)
-    comp2.render(last.cells)
-    assert G.agreement(comp2.urban, ft.mask)["pixel_agreement"] > 0.8
-
-
-def test_drift_never_repeats_a_frame_even_when_cells_rematch(world):
-    scenes, sets = world
-    cfg = _cfg(motion="drift", sticky=0.0)  # every cell is re-matched every frame
-    m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+    shown: dict = {}
     last: dict = {}
-    for x in (70, 71, 72, 73, 74, 75):
-        res = m.step(G.extract(_frame(x), SIZE))
-        now = {c.box: (c.grid, c.cand, c.shift) for c in res.cells}
-        assert not [b for b, w in now.items() if last.get(b) == w]  # no identical cell
+    hopped = 0
+    for _ in range(8):  # a still frame: the case that used to flicker or freeze
+        res = m.step(ft)
+        now = {c.box: c.cand for c in res.cells}
+        for box, cand in now.items():
+            assert cand not in shown.get(box, [])[-4:]  # nothing from its last 4 frames
+            shown.setdefault(box, []).append(cand)
+        if last:
+            assert all(last.get(b) != c for b, c in now.items())  # every cell changes
+            grid = {c.box: c.grid for c in res.cells}
+            hopped += sum(
+                1 for b, c in now.items() if c in {w for b2, w in last.items() if b2 != b and
+                                                     grid.get(b2) == grid[b]}
+            )  # fmt: skip
         last = now
+        comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+        comp.render(res.cells)
+        assert G.agreement(comp.urban, ft.mask)["pixel_agreement"] > 0.8  # still draws the edge
+    assert hopped > 0  # some windows moved to a neighbouring cell
 
 
 # -- monitor ---------------------------------------------------------------------------------------

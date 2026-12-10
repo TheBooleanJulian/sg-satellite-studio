@@ -50,8 +50,8 @@ real Singapore edges: black becomes forest, white becomes built-up land, and eac
   candidate windows (positions × 16 rotations × 4 zoom-outs × scenes) are scored on how well
   their land cover traces the silhouette. An adaptive quadtree layout (one window for a uniform
   frame, down to 16×16 at edges), no ground overlap between windows, a seam pass for
-  continuous land cover and dates, drifting windows (still areas pan slowly, so no two frames
-  are identical and nothing flickers), dark water accepted as black but not bright blue water,
+  continuous land cover and dates, hopping windows (every cell changes every frame, but to a
+  neighbour's view or a look-alike, so still scenes reshuffle instead of flashing), dark water accepted as black but not bright blue water,
   a stricter cloud rule for big windows, and output in the source aspect (4:3, no bars).
 - **Looks like Singapore:** light areas are built from housing estates and urban blocks, dark
   areas from forest, parks and water, and a spread penalty draws places from across the island.
@@ -147,7 +147,7 @@ in `.env.example`:
 Main knobs:
 - `build-library`: `--tile-size`, `--zooms`, `--rotations`, `--min-valid`, `--cloud-buffer`, `--per-location`
 - `mosaic`: `--grid`, `--size`, `--fit pad|crop|stretch`, `--render-mode colour|grayscale`, `--weights` (e.g. `spread=0`, `water=0`), `--duplicates`, `--unique-by tile|location`, `--candidates`, `--lum-correction`, `--mapping-percentiles 2,80`, `--spread-radius`, `--spread-same-place`
-- `geomosaic`: `--layout 1a2a4a8a16|8a16|8`, `--margin`, `--motion drift|sticky|fresh` (`--carryover` = sticky) + `--sticky 0.03|off`, `--no-monitor`, `--seam-weight`, `--date-weight`, `--height`, `--scenes`, `--stills`, plus `--start`/`--duration`, `--no-audio`, `--no-comparison`, `--crf`
+- `geomosaic`: `--layout 1a2a4a8a16|8a16|8`, `--margin`, `--motion hop|sticky|fresh` (`--carryover` = sticky) + `--sticky 0.03|off`, `--no-monitor`, `--seam-weight`, `--date-weight`, `--height`, `--scenes`, `--stills`, plus `--start`/`--duration`, `--no-audio`, `--no-comparison`, `--crf`
 - `animate`: the mosaic options plus `--start`/`--duration` (seconds), `--sticky 0.08|off`, `--no-audio`, `--no-comparison`, `--crf`
 
 ## Project Structure

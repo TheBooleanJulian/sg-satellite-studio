@@ -21,7 +21,6 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from scipy.ndimage import map_coordinates
 
 from . import boundary, geo
-from .geomosaic import drifted_centre
 from .library import footprint_corners
 
 FONTS = Path(__file__).parent / "assets" / "fonts"
@@ -196,7 +195,6 @@ class Monitor:
         cx, cy, scale, rot, si = ws.meta[cell.cand]
         pw, ph = cell.box[2] - cell.box[0], cell.box[3] - cell.box[1]
         gw, gh = pw * self.cfg.gsd / scale, ph * self.cfg.gsd / scale
-        cx, cy = drifted_centre(cx, cy, rot, scale, cell.shift, self.cfg.gsd)
         return cx, cy, gw, gh, rot, scale, int(si)
 
     def featured(self, fi: FrameInfo, recent=()) -> int:

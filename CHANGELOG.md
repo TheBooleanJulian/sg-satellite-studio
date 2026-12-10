@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-### Changed (drift, quadtree, dark water, 2026-12-11)
-- Motion `drift` is the new video default (`--motion drift|sticky|fresh`; `--carryover` =
-  sticky). A kept window pans 1 px a frame across the ground, so no two frames are identical
-  and still areas glide instead of flickering. A cell takes a new window when its target moves
-  or its pan has covered 300 m (staggered per cell), and is penalised for taking the same
-  window again. `fresh` (every window new every frame) flickered at 30 fps in still scenes.
+### Changed (hop, quadtree, dark water, 2026-12-11)
+- Motion `hop` is the new video default (`--motion hop|sticky|fresh`; `--carryover` =
+  sticky). Every cell still changes every frame, but never back to a window it showed in its
+  last 8 frames, and it prefers a window a neighbouring cell showed last frame and one whose
+  mean colour is close to the window it replaces. Still scenes reshuffle similar views instead
+  of flashing all-new ones (`fresh`, every window new and off the previous frame's ground,
+  flickered at 30 fps). A panning `drift` mode was tried and dropped (Julian: no panning).
 - Layout is a quadtree over 1, 2, 4, 8 and 16 cells per side (`--layout 1a2a4a8a16`, the
   default). A cell splits only where four smaller windows fit clearly better, so a uniform
   black or white frame is one or a few big windows instead of 64 mixed ones. Grids 1 and 2
@@ -15,8 +16,6 @@
 - Land cover lc-5: water as dark and green as vegetation (`dark water`) stays acceptable for
   black (cost 0.2); bright or blue water now counts as fully wrong for black (was 0.5). The
   monitor's land-cover legend shows both kinds.
-- Manifest cells carry the drift `[x0, y0, x1, y1, window, shift_x, shift_y]`; `carried_over`
-  counts only identical pixels (same window, same shift).
 
 ### Added (full length, 2026-12-10)
 - `geomosaic --replay`: join segment manifests (rendered in parallel) into one video with

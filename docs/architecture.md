@@ -172,14 +172,16 @@ provider-agnostic.
     API would need R2 access keys. So a bigger video is uploaded as 256 MiB byte parts plus a
     `<key>.parts.json` index, and the Worker answers each range by streaming the parts it
     covers into a `FixedLengthStream`. The page still sees one MP4 with byte ranges.
-21. **Drift instead of fresh.** Fresh mode (decision 17) met "no two identical frames" by
-    replacing every window every frame, which flickers at 30 fps in still scenes. Drift keeps a
-    window while its target holds but pans it `drift_px` (1 px) per frame across the ground,
-    in the same screen direction for every cell, so still areas read as a slow flyover. A
-    window is replaced when its target moves (`sticky`), or after it has panned `drift_max_m`
-    (300 m, inside the 300 m cloud margin), with lives staggered per cell (15–60 frames) so
-    replacements trickle instead of landing together; the cell's previous window then costs
-    `repeat_penalty` more. Ground non-overlap is checked on window centres, not drifted ones.
+21. **Hop instead of fresh.** Fresh mode (decision 17) met "no two identical frames" by
+    replacing every window every frame with one off the previous frame's ground; at 30 fps
+    that flickers in still scenes, because each cell jumps to an unrelated colour. Hop still
+    re-matches every cell every frame (from cached top-k candidates, so it stays ~2 s a
+    frame), but scores candidates with: a ban on windows the cell showed in its last
+    `hop_memory` (8) frames (banning only the last one lets a cell strobe between two), a
+    `hop_bonus` for windows a same-size neighbouring cell showed last frame (added to the
+    candidates with their own cost), and `look_weight` × the change in mean colour from the
+    window being replaced. The result is a reshuffle of similar views. A panning variant
+    (windows held and slid 1 px a frame) was rejected.
 22. **Quadtree layout.** Grids 1, 2, 4, 8 and 16 cells per side. Each frame, cached top-k
     costs are refreshed where the target moved, then each cell splits into four only when
     their mean cost beats its own by `margin` (± `hysteresis` over time). A clean, cloud-free

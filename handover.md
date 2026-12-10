@@ -7,10 +7,10 @@ is live at https://sg-satellite-studio.thebooleanjulian.dev, with its videos in 
 [docs/architecture.md](docs/architecture.md).
 
 ## Julian's next steps
-- [ ] Watch the v2 previews: `output/geo/v2/open.monitor.mp4` (0:00, the black opening) and
+- [ ] Watch the v2 (hop) previews: `output/geo/v2/open.monitor.mp4` (0:00, the black opening) and
       `output/geo/v2/clip30.monitor.mp4` (0:30, same span as the old live clip)
-- [ ] Judge the v2 full render (`output/geo/full2/`, ~4 h, started 2026-12-11), then say whether
-      to publish it to R2; then decide which local files to delete
+- [ ] If the previews are right, say so and the full render (~4 h) starts; then judge it,
+      say whether to publish it to R2, and decide which local files to delete
 - [ ] Delete the stale window-set caches (see "Disk") whenever convenient
 - [ ] Merge PR #5 into `dev` once the render is satisfactory
 
@@ -49,10 +49,10 @@ cd site && npx wrangler deploy
    whole frame) would read better.
 
 ## v2 engine (2026-12-11): fixes for the three problems
-- **Flicker:** motion `drift` (default). A window stays while its target holds and pans 1 px a
-  frame; it is replaced when the silhouette moves there or after a staggered 300 m pan, and its
-  own cell is penalised for taking it again. No two frames are identical (carry-over 0), and
-  only ~30–50 windows change per frame instead of all ~120.
+- **Flicker:** motion `hop` (default; Julian chose a mix of "tiles hop to neighbours" and
+  "fresh but look-alike", 2026-12-11, after rejecting panning). Every cell changes every frame,
+  never back to a window from its last 8 frames, preferring a neighbour's last window and one
+  with a similar mean colour.
 - **Blue water:** land cover lc-5 splits water. Dark green water still counts as black (cost
   0.2); bright blue water counts as wrong for black.
 - **Too many tiles:** quadtree layout over 1, 2, 4, 8, 16 cells per side. An all-black or

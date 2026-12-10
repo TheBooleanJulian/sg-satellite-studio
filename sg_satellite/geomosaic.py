@@ -28,10 +28,10 @@ Motion (``GeoConfig.motion``):
 
 - ``sticky``: a cell keeps its window until its target changed by more than ``sticky`` (mean
   absolute change of the white share) since the window was chosen.
-- ``drift`` (video default): sticky, but a kept window pans ``drift_px`` per frame across the
-  ground, so no two frames are identical and still areas move instead of flickering. A cell
-  takes a new window when its target moves or its pan has covered ``drift_max_m`` (staggered
-  per cell), and is penalised for taking the same window again.
+- ``hop`` (video default): every cell takes a new window every frame, but never one it showed
+  in the last ``hop_memory`` frames, preferring (``hop_bonus``) a window a neighbouring cell
+  showed last frame and (``look_weight``) one that looks like the window it replaces (mean
+  colour). Still areas reshuffle similar views instead of flashing all-new ones.
 - ``fresh``: every frame takes new windows everywhere, none near the previous frame's ground.
 """
 
@@ -73,7 +73,7 @@ COVER_COLOURS = {
 }  # fmt: skip
 # zoom (scale > 1 magnifies) for grids too coarse to find one clean window of native 10 m/px
 COARSE_SCALES = {1: (3.0, 2.0), 2: (2.0, 1.5, 1.0)}
-MOTIONS = ("drift", "sticky", "fresh")
+MOTIONS = ("hop", "sticky", "fresh")
 CHUNK = 200_000  # candidates per matmul block
 ROWS = 128  # target rows per cost block
 SEAM_POINTS = 8  # samples along a shared border
@@ -102,11 +102,10 @@ class GeoConfig:
     seam_rounds: int = 2
     stay_bonus: float = 0.02  # sticky: a re-matched cell's previous window gets this discount
     sticky: float | None = 0.03  # None re-matches every cell every frame
-    motion: str = "sticky"  # sticky | drift | fresh (see the module docstring)
-    drift_px: float = 1.0  # drift: pan per frame, output pixels
-    drift_max_m: float = 300.0  # drift: a window pans at most this far on the ground
-    drift_frames: tuple[int, int] = (15, 60)  # drift: bounds of a window's life, frames
-    repeat_penalty: float = 0.1  # drift: cost added to a cell's own previous window
+    motion: str = "sticky"  # sticky | hop | fresh (see the module docstring)
+    hop_memory: int = 8  # hop: a cell never re-shows a window from its last this many frames
+    hop_bonus: float = 0.03  # hop: discount for a window a neighbouring cell showed last frame
+    look_weight: float = 0.3  # hop: cost per unit of mean-colour change (0..1) in the cell
     dark_water_luma: float = 0.28  # water darker than this and green enough reads as vegetation
     dark_water_blue: float = -0.04  # ...green enough: smoothed blue - green below this
     gsd: float = 10.0
@@ -408,9 +407,6 @@ class Cell:
     anchor: np.ndarray | None = None  # target when the window was chosen
     cost: float = 0.0
     top: tuple | None = None  # (candidates, costs) considered by the seam pass
-    shift: tuple[float, float] = (0.0, 0.0)  # drift: pan so far, output px (x right, y down)
-    born: int = 0  # drift: frame the window was taken
-    expire: int = 0  # drift: frame the window is replaced even if its target holds
 
 
 @dataclass
@@ -489,7 +485,7 @@ class GeoMatcher:
     Cells are keyed ``(grid, index)``. Each frame: refresh the cached top-k candidates of every
     cell whose target moved, decide the layout from the root grid down (split where the four
     smaller cells beat their parent by ``margin``), then re-match the cells that need it (new in
-    the layout, target moved, ``fresh`` mode, or a drifting window at the end of its life).
+    the layout, target moved, or every cell in ``hop`` and ``fresh`` modes).
     """
 
     def __init__(self, scenes: list[Scene], sets: dict[int, WindowSet], cfg: GeoConfig, size):
@@ -506,6 +502,9 @@ class GeoMatcher:
         self.costs: dict = {}  # (grid, index) -> (top-k candidates, costs, target, edges)
         self.cells: dict = {}  # (grid, index) -> Cell
         self.frame = 0
+        self.history: dict = {}  # hop: (grid, index) -> windows shown in its last frames
+        self.looks: dict = {}  # hop: (grid, cand) -> mean colour 0..1
+        self.adjust: dict = {}  # this frame: key -> (candidates, score adjustment)
 
     # keys and geometry
     def kids(self, key) -> list:
@@ -569,20 +568,36 @@ class GeoMatcher:
         self.split[key] = now
         return (below, [k for p in parts for k in p[1]]) if now else (own, [key])
 
-    def _life(self, key, cell: Cell) -> int:
-        """Frames a drifting window lives: until it has panned drift_max_m, staggered per cell."""
-        cfg = self.cfg
-        m_per_frame = cfg.drift_px * cfg.gsd / float(self.sets[cell.grid].meta[cell.cand, 2])
-        lo, hi = cfg.drift_frames
-        full = np.clip(cfg.drift_max_m / max(m_per_frame, 1e-6), lo, hi)
-        frac = ((key[0] * 7919 + key[1] * 104729 + self.frame * 31) % 997) / 997
-        return max(int(full * (0.6 + 0.4 * frac)), 1)
+    def look(self, grid: int, c: int) -> np.ndarray:
+        """Mean colour of a window (6 x 4 sample points), cached."""
+        k = (grid, int(c))
+        if k not in self.looks:
+            ws = self.sets[grid]
+            cx, cy, scale, rot, si = ws.meta[c]
+            gw, gh = ws.ground_size(int(c), ws.cell_px, self.cfg.gsd)
+            sc = self.scenes[int(si)]
+            rc = _sample_coords(sc.transform, cx, cy, gw, gh, rot, 6, 4).reshape(2, -1)
+            self.looks[k] = np.array(
+                [map_coordinates(sc.img[b], rc, order=0).mean() / 255 for b in range(3)]
+            )
+        return self.looks[k]
+
+    def _hop_entry(self, key, entry, hops: list[int]):
+        """Add neighbours' last windows to a cell's candidates, with their own costs."""
+        idx, val, t, e = entry
+        extra = np.array([c for c in hops if c not in set(idx.tolist())], dtype=idx.dtype)
+        if len(extra):
+            ws = self.sets[key[0]]
+            sub = WindowSet(ws.grid, ws.cell_px, ws.desc, ws.meta[extra], ws.D[:, extra])
+            idx = np.concatenate([idx, extra])
+            val = np.concatenate([val, sub.cost(t[None], e[None], self.cfg.edge_weight)[0]])
+        return idx, val, t, e
 
     def step(self, ft: FrameTarget) -> StepResult:
         cfg = self.cfg
         t0 = time.perf_counter()
         fresh = cfg.motion == "fresh"
-        drift = cfg.motion == "drift"
+        hop = cfg.motion == "hop"
         targets = {g: grid_targets(ft, g, self.sets[g].desc)[:2] for g in self.levels}
         for g in self.levels:  # refresh cached candidates where the target moved
             t, e = targets[g]
@@ -618,14 +633,12 @@ class GeoMatcher:
             g, i = key
             t, e = targets[g][0][i], targets[g][1][i]
             cell = self.cells.get(key)
-            if (
-                cell is None
-                or self._changed(cell.anchor, t, cfg.sticky)
-                or (drift and self.frame >= cell.expire)
-            ):
+            if cell is None or hop or self._changed(cell.anchor, t, cfg.sticky):
                 todo[key] = (*self.costs[key][:2], t, e)
         prev = {key: self.cells[key].cand for key in todo if key in self.cells}
-        olds = {key: (self.cells[key].born, self.cells[key].expire) for key in prev}
+        self.adjust = {}
+        if hop:
+            self._hop_scores(todo, prev)
         for key in todo:
             self._release(key)
         self._assign(todo, prev)
@@ -633,17 +646,12 @@ class GeoMatcher:
         seam_moves = self._seams(set(todo), prev)
         for key in ghosts:
             self.occ.remove(key)
-        for key, cell in self.cells.items():
-            # re-matched to the same window before its life ran out: keep panning (restarting
-            # could repeat the previous frame's pixels)
-            same = drift and key in olds and before[key] == cell.cand and self.frame < olds[key][1]
-            if key in todo and not same:
-                cell.born, cell.shift = self.frame, (0.0, 0.0)
-                cell.expire = self.frame + self._life(key, cell) if drift else 0
-            elif drift:
-                if key in todo:
-                    cell.born, cell.expire = olds[key]
-                cell.shift = ((self.frame - cell.born) * cfg.drift_px, 0.0)
+        if hop:
+            for key in list(self.history):
+                if key not in self.cells:
+                    del self.history[key]
+            for key, cell in self.cells.items():
+                self.history[key] = (self.history.get(key, []) + [cell.cand])[-cfg.hop_memory :]
         changed = [
             self.cells[key].box for key in todo if before.get(key, -1) != self.cells[key].cand
         ]
@@ -664,25 +672,52 @@ class GeoMatcher:
         self.frame += 1
         return StepResult(cells, changed, metrics)
 
+    def _hop_scores(self, todo: dict, prev: dict) -> None:
+        """Hop: add neighbours' last windows as candidates; ban the cell's recent windows, favour
+        neighbours' windows and windows that look like the one being replaced."""
+        cfg = self.cfg
+        keys = [k for k in todo if k in prev]
+        nbrs = neighbours([self.cells[k].box for k in keys])
+        for n, key in enumerate(keys):
+            hops = [prev[keys[j]] for j, *_ in nbrs[n] if keys[j][0] == key[0]]
+            todo[key] = idx_val = self._hop_entry(key, todo[key], hops)
+            idx = idx_val[0]
+            adj = np.zeros(len(idx))
+            adj[np.isin(idx, self.history.get(key, []))] = np.inf  # never re-show recent windows
+            adj[np.isin(idx, hops)] -= cfg.hop_bonus
+            if cfg.look_weight:
+                was = self.look(key[0], prev[key])
+                looks = np.array([self.look(key[0], c) for c in idx])
+                adj += cfg.look_weight * np.abs(looks - was).mean(1)
+            self.adjust[key] = adj
+
+    def _delta(self, key, idx: np.ndarray, prev: dict) -> np.ndarray:
+        """Score adjustment of a cell's candidates: hop scores, or the sticky stay bonus."""
+        if key in self.adjust:
+            return self.adjust[key]
+        out = np.zeros(len(idx))
+        if key in prev:
+            out[idx == prev[key]] -= self.cfg.stay_bonus
+        return out
+
     def _assign(self, todo: dict, prev: dict) -> None:
-        """Greedy over (cell, candidate) pairs by cost. A cell's previous window gets a discount
-        (sticky) or a penalty (drift: the cell should show a new place)."""
-        delta = self.cfg.repeat_penalty if self.cfg.motion == "drift" else -self.cfg.stay_bonus
+        """Greedy over (cell, candidate) pairs by adjusted cost (see ``_delta``)."""
         pairs = []
         for key, (idx, val, _, _) in todo.items():
-            v = val.astype(np.float64)
-            if key in prev:
-                v[idx == prev[key]] += delta
+            v = val.astype(np.float64) + self._delta(key, idx, prev)
             pairs += [(float(v[n]), key, int(idx[n]), float(val[n])) for n in range(len(idx))]
         pairs.sort(key=lambda p: (p[0], p[1], p[2]))
-        for _, key, c, cost in pairs:
+        for score, key, c, cost in pairs:
+            if score == np.inf:
+                continue
             if key not in self.cells and self._free(key, key[0], c):
                 self._new_cell(key, c, cost, todo[key])
         for key in [k for k in todo if k not in self.cells]:  # top-k exhausted: full row
             _, _, t, e = todo[key]
             row = self.sets[key[0]].cost(t[None], e[None], self.cfg.edge_weight)[0]
+            banned = set(self.history.get(key, [])) if key in self.adjust else set()
             for c in np.argsort(row, kind="stable"):
-                if self._free(key, key[0], int(c)):
+                if int(c) not in banned and self._free(key, key[0], int(c)):
                     self._new_cell(key, int(c), float(row[c]), todo[key])
                     break
 
@@ -698,7 +733,6 @@ class GeoMatcher:
         cfg = self.cfg
         if not keys or (cfg.seam_weight <= 0 and cfg.date_weight <= 0):
             return 0
-        delta = cfg.repeat_penalty if cfg.motion == "drift" else -cfg.stay_bonus
         order = sorted(self.cells, key=lambda k: self.cells[k].box[::-1])
         pos = {k: n for n, k in enumerate(order)}
         nbrs = neighbours([self.cells[k].box for k in order])
@@ -709,9 +743,8 @@ class GeoMatcher:
                 cell = self.cells[key]
                 ws = self.sets[cell.grid]
                 cands, base = cell.top
-                score = base.astype(np.float64).copy()
-                if key in prev:
-                    score[cands == prev[key]] += delta
+                adj = self._delta(key, cands, prev)
+                score = base.astype(np.float64) + (adj if len(adj) == len(cands) else 0)
                 for j, mine, theirs, span in nbrs[pos[key]]:
                     other = self.cells[order[j]]
                     ows = self.sets[other.grid]
@@ -722,7 +755,7 @@ class GeoMatcher:
                     score += cfg.date_weight * diff_date / len(nbrs[pos[key]])
                 for n in np.argsort(score, kind="stable"):
                     c = int(cands[n])
-                    if c == cell.cand:
+                    if c == cell.cand or score[n] == np.inf:
                         break
                     if self._free(key, cell.grid, c):
                         self._take(key, cell, c, float(base[n]), cell.anchor)
@@ -734,15 +767,6 @@ class GeoMatcher:
         return moves
 
 
-def drifted_centre(cx, cy, rot, scale, shift, gsd):
-    """Ground centre of a window panned by ``shift`` output pixels (x right, y down)."""
-    if shift == (0.0, 0.0):
-        return cx, cy
-    lx, ly = shift[0] * gsd / scale, -shift[1] * gsd / scale
-    t = np.deg2rad(rot)
-    return cx + lx * np.cos(t) - ly * np.sin(t), cy + lx * np.sin(t) + ly * np.cos(t)
-
-
 # -- 6. render ----------------------------------------------------------------------------------
 class GeoCompositor:
     """Keeps the frame canvas and the urban mask; re-renders only boxes whose window changed."""
@@ -752,7 +776,7 @@ class GeoCompositor:
         self.frame = np.zeros((size[1], size[0], 3), np.uint8)
         self.urban = np.zeros((size[1], size[0]), bool)
         self.cover = np.zeros((size[1], size[0], 3), np.uint8)
-        self.drawn: dict = {}  # box -> (grid, cand, shift)
+        self.drawn: dict = {}  # box -> (grid, cand)
 
     def window(self, cell: Cell, *, cover: bool = False):
         ws = self.sets[cell.grid]
@@ -761,7 +785,6 @@ class GeoCompositor:
         x0, y0, x1, y1 = cell.box
         pw, ph = x1 - x0, y1 - y0
         gw, gh = pw * self.cfg.gsd / scale, ph * self.cfg.gsd / scale
-        cx, cy = drifted_centre(cx, cy, rot, scale, cell.shift, self.cfg.gsd)
         rc = _sample_coords(sc.transform, cx, cy, gw, gh, rot, pw, ph)
         rgb = np.stack([map_coordinates(sc.img[k], rc, order=1, prefilter=False) for k in range(3)])
         urban = map_coordinates(sc.layers["u"], rc, order=0) > 0.5
@@ -777,7 +800,7 @@ class GeoCompositor:
         for box in [b for b in self.drawn if b not in boxes]:
             del self.drawn[box]
         for c in cells:
-            if self.drawn.get(c.box) == (c.grid, c.cand, c.shift) and not cover:
+            if self.drawn.get(c.box) == (c.grid, c.cand) and not cover:
                 continue
             rgb, urban, col = self.window(c, cover=cover)
             x0, y0, x1, y1 = c.box
@@ -785,7 +808,7 @@ class GeoCompositor:
             self.urban[y0:y1, x0:x1] = urban
             if col is not None:
                 self.cover[y0:y1, x0:x1] = col
-            self.drawn[c.box] = (c.grid, c.cand, c.shift)
+            self.drawn[c.box] = (c.grid, c.cand)
         return self.frame
 
 
@@ -870,11 +893,7 @@ def _load_replay(paths: list[Path], frames_dir: Path, out: dict) -> tuple[int, i
         if any("cand" not in r for r in rows):
             raise ValueError(f"{path} has no window indices; re-render it with this version")
         for f in m["frames"]:
-            cells = [
-                Cell(tuple(c[:4]), rows[c[4]]["grid"], rows[c[4]]["cand"],
-                     shift=(float(c[5]), float(c[6])) if len(c) > 5 else (0.0, 0.0))
-                for c in f["cells"]
-            ]  # fmt: skip
+            cells = [Cell(tuple(c[:4]), rows[c[4]]["grid"], rows[c[4]]["cand"]) for c in f["cells"]]
             out[f["frame"]] = (cells, {k: v for k, v in f["metrics"].items() if k not in drop})
     nums = sorted(out)
     if nums != list(range(nums[0], nums[-1] + 1)):
@@ -1005,7 +1024,7 @@ def render_geomosaic(
             img = comp.render(res.cells, cover=mon is not None)
             enc.stdin.write(img.tobytes())
             metrics = {**res.metrics, **agreement(comp.urban, ft.mask)}
-            now_boxes = {c.box: (c.grid, c.cand, c.shift) for c in res.cells}  # same pixels
+            now_boxes = {c.box: (c.grid, c.cand) for c in res.cells}
             metrics["carried_over"] = sum(1 for b, w in now_boxes.items() if prev_boxes.get(b) == w)
             prev_boxes = now_boxes
             refs = [table.ref(c) for c in res.cells]
@@ -1026,10 +1045,7 @@ def render_geomosaic(
                     "timestamp_ms": fr["timestamp_ms"],
                     "source_frame_sha256": fr["sha256"],
                     "colours": [list(c) for c in ft.colours],
-                    "cells": [
-                        [*c.box, r, *(round(v, 3) for v in c.shift)]
-                        for c, r in zip(res.cells, refs, strict=True)
-                    ],
+                    "cells": [[*c.box, r] for c, r in zip(res.cells, refs, strict=True)],
                     "metrics": metrics,
                 }
             )

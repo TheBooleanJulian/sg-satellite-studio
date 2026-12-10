@@ -94,7 +94,8 @@ class GeoConfig:
     scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
     budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
     edge_weight: float = 2.0
-    topk: int = 60
+    topk: int = 60  # candidates kept per cell: the best window of each of this many places
+    topk_pool: int = 600  # ...chosen from this many best windows
     clean_m: float = 300.0  # every window point this far from cloud, shadow and nodata
     strict_from_m: float = 1500.0  # windows at least this wide on the ground use the strict rule
     puff_clear_m: float = 50.0  # strict rule: distance from detected cloud puffs
@@ -507,6 +508,7 @@ class GeoMatcher:
         self.cells: dict = {}  # (grid, index) -> Cell
         self.frame = 0
         self.history: dict = {}  # hop: (grid, index) -> windows shown in its last frames
+        self.spot_ids: dict = {}  # grid -> place id per window
         self.looks: dict = {}  # hop: (grid, cand) -> mean colour 0..1
         self.adjust: dict = {}  # this frame: key -> (candidates, score adjustment)
 
@@ -540,19 +542,43 @@ class GeoMatcher:
     def _changed(a, b, sticky) -> bool:
         return a is None or sticky is None or float(np.abs(a - b).mean()) > sticky
 
+    def _spots(self, grid: int) -> np.ndarray:
+        """Place id of every window: ground cells of half a native cell width (at most 1 km).
+        Windows of one place differ only in rotation, zoom or date."""
+        if grid not in self.spot_ids:
+            ws = self.sets[grid]
+            size = min(0.5 * ws.cell_px[0] * self.cfg.gsd, 1000.0)
+            ij = np.floor(ws.meta[:, :2] / size).astype(np.int64)
+            self.spot_ids[grid] = ij[:, 0] * 1_000_003 + ij[:, 1]
+        return self.spot_ids[grid]
+
     def _costs(self, grid: int, t: np.ndarray, e: np.ndarray):
-        """Top-k candidates per target row and their costs, best first."""
+        """Per target row: the best window of each of ``topk`` different places, best first.
+
+        Keeping one window per place (rather than the top windows overall, which are mostly
+        rotations, zooms and dates of a few spots) means a neighbour taking one spot costs a
+        cell one candidate, not a dozen.
+        """
         ws = self.sets[grid]
+        spots = self._spots(grid)
+        pool = min(max(self.cfg.topk_pool, self.cfg.topk), len(ws))
         k = min(self.cfg.topk, len(ws))
         idx, val = [], []
         for s in range(0, len(t), ROWS):
             c = ws.cost(t[s : s + ROWS], e[s : s + ROWS], self.cfg.edge_weight)
-            part = np.argpartition(c, k - 1, axis=1)[:, :k]
+            part = np.argpartition(c, pool - 1, axis=1)[:, :pool]
             pv = np.take_along_axis(c, part, 1)
             o = np.argsort(pv, axis=1, kind="stable")
-            idx.append(np.take_along_axis(part, o, 1))
-            val.append(np.take_along_axis(pv, o, 1))
-        return np.concatenate(idx), np.concatenate(val)
+            part, pv = np.take_along_axis(part, o, 1), np.take_along_axis(pv, o, 1)
+            for r in range(len(part)):
+                _, first = np.unique(spots[part[r]], return_index=True)
+                keep = np.sort(first)[:k]
+                if len(keep) < k:  # fewer places than k: fill with the next best windows
+                    rest = np.setdiff1d(np.arange(len(part[r])), keep)[: k - len(keep)]
+                    keep = np.sort(np.concatenate([keep, rest]))
+                idx.append(part[r, keep])
+                val.append(pv[r, keep])
+        return np.array(idx), np.array(val)
 
     def _layout(self, key, first: bool) -> tuple[float, list]:
         """(cost, active cells) of the best layout under ``key``."""

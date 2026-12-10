@@ -260,6 +260,17 @@ def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbo
     assert recent < 0.1 * cells  # recent windows only when good ones run short
 
 
+def test_candidate_lists_hold_one_window_per_place(world):
+    scenes, sets = world
+    m = G.GeoMatcher(scenes, sets, _cfg(topk=10, topk_pool=200), SIZE)
+    t, e, _ = G.grid_targets(G.extract(_frame(70), SIZE), CFG.small, sets[CFG.small].desc)
+    idx, val = m._costs(CFG.small, t, e)
+    spots = m._spots(CFG.small)
+    for row, v in zip(idx, val, strict=True):
+        assert len(set(spots[row].tolist())) == len(row)  # ten different places
+        assert (np.diff(v) >= 0).all()  # best first
+
+
 # -- monitor ---------------------------------------------------------------------------------------
 def _areas():
     """Two synthetic planning areas over the synthetic scene (west and east halves)."""

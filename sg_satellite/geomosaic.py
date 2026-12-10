@@ -28,10 +28,12 @@ Motion (``GeoConfig.motion``):
 
 - ``sticky``: a cell keeps its window until its target changed by more than ``sticky`` (mean
   absolute change of the white share) since the window was chosen.
-- ``hop`` (video default): every cell takes a new window every frame, but never one it showed
-  in the last ``hop_memory`` frames, preferring (``hop_bonus``) a window a neighbouring cell
-  showed last frame and (``look_weight``) one that looks like the window it replaces (mean
-  colour). Still areas reshuffle similar views instead of flashing all-new ones.
+- ``hop`` (video default): every cell takes a new window every frame (never last frame's;
+  ``hop_repeat`` more for one from its last ``hop_memory`` frames), preferring (``hop_bonus``)
+  a window a neighbouring cell showed last frame, if it fits nearly as well
+  (``hop_tolerance``), and (``look_weight``) one that looks like the window it replaces
+  (mean colour). Still areas reshuffle similar views instead of flashing all-new ones; when
+  good windows run short, land cover wins over variety.
 - ``fresh``: every frame takes new windows everywhere, none near the previous frame's ground.
 """
 
@@ -103,8 +105,10 @@ class GeoConfig:
     stay_bonus: float = 0.02  # sticky: a re-matched cell's previous window gets this discount
     sticky: float | None = 0.03  # None re-matches every cell every frame
     motion: str = "sticky"  # sticky | hop | fresh (see the module docstring)
-    hop_memory: int = 8  # hop: a cell never re-shows a window from its last this many frames
+    hop_memory: int = 8  # hop: a cell's recent windows (last frame's is never re-shown)
+    hop_repeat: float = 0.15  # hop: cost added to a window from the cell's recent frames
     hop_bonus: float = 0.03  # hop: discount for a window a neighbouring cell showed last frame
+    hop_tolerance: float = 0.1  # hop: a neighbour's window is offered only this close to best
     look_weight: float = 0.3  # hop: cost per unit of mean-colour change (0..1) in the cell
     dark_water_luma: float = 0.28  # water darker than this and green enough reads as vegetation
     dark_water_blue: float = -0.04  # ...green enough: smoothed blue - green below this
@@ -589,8 +593,10 @@ class GeoMatcher:
         if len(extra):
             ws = self.sets[key[0]]
             sub = WindowSet(ws.grid, ws.cell_px, ws.desc, ws.meta[extra], ws.D[:, extra])
-            idx = np.concatenate([idx, extra])
-            val = np.concatenate([val, sub.cost(t[None], e[None], self.cfg.edge_weight)[0]])
+            cost = sub.cost(t[None], e[None], self.cfg.edge_weight)[0]
+            fits = cost <= val[0] + self.cfg.hop_tolerance  # never a badly matched neighbour
+            idx = np.concatenate([idx, extra[fits]])
+            val = np.concatenate([val, cost[fits]])
         return idx, val, t, e
 
     def step(self, ft: FrameTarget) -> StepResult:
@@ -683,7 +689,8 @@ class GeoMatcher:
             todo[key] = idx_val = self._hop_entry(key, todo[key], hops)
             idx = idx_val[0]
             adj = np.zeros(len(idx))
-            adj[np.isin(idx, self.history.get(key, []))] = np.inf  # never re-show recent windows
+            adj[np.isin(idx, self.history.get(key, []))] += cfg.hop_repeat
+            adj[idx == prev[key]] = np.inf  # never last frame's window: no carry-over
             adj[np.isin(idx, hops)] -= cfg.hop_bonus
             if cfg.look_weight:
                 was = self.look(key[0], prev[key])
@@ -715,7 +722,9 @@ class GeoMatcher:
         for key in [k for k in todo if k not in self.cells]:  # top-k exhausted: full row
             _, _, t, e = todo[key]
             row = self.sets[key[0]].cost(t[None], e[None], self.cfg.edge_weight)[0]
-            banned = set(self.history.get(key, [])) if key in self.adjust else set()
+            banned = (
+                {self.history[key][-1]} if key in self.adjust and self.history.get(key) else set()
+            )
             for c in np.argsort(row, kind="stable"):
                 if int(c) not in banned and self._free(key, key[0], int(c)):
                     self._new_cell(key, int(c), float(row[c]), todo[key])

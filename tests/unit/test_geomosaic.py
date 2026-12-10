@@ -230,19 +230,20 @@ def test_quadtree_keeps_a_uniform_frame_whole_and_splits_at_edges(world):
     assert G.agreement(comp.urban, edge.mask)["pixel_agreement"] > 0.85
 
 
-def test_hop_changes_every_cell_never_repeats_recent_windows_and_reuses_neighbours(world):
+def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
     cfg = _cfg(motion="hop", hop_memory=4)
     m = G.GeoMatcher(scenes, sets, cfg, SIZE)
     ft = G.extract(_frame(70), SIZE)
     shown: dict = {}
     last: dict = {}
-    hopped = 0
+    hopped = recent = cells = 0
     for _ in range(8):  # a still frame: the case that used to flicker or freeze
         res = m.step(ft)
         now = {c.box: c.cand for c in res.cells}
+        cells += len(now)
         for box, cand in now.items():
-            assert cand not in shown.get(box, [])[-4:]  # nothing from its last 4 frames
+            recent += cand in shown.get(box, [])[-4:]  # a window from its last 4 frames
             shown.setdefault(box, []).append(cand)
         if last:
             assert all(last.get(b) != c for b, c in now.items())  # every cell changes
@@ -256,6 +257,7 @@ def test_hop_changes_every_cell_never_repeats_recent_windows_and_reuses_neighbou
         comp.render(res.cells)
         assert G.agreement(comp.urban, ft.mask)["pixel_agreement"] > 0.8  # still draws the edge
     assert hopped > 0  # some windows moved to a neighbouring cell
+    assert recent < 0.1 * cells  # recent windows only when good ones run short
 
 
 # -- monitor ---------------------------------------------------------------------------------------

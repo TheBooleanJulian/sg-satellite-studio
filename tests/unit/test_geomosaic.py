@@ -46,12 +46,12 @@ def _scene(seed: int = 0) -> G.Scene:
 def world():
     scenes = [_scene(0), _scene(1)]
     sets = {}
-    for g in (CFG.big, CFG.small):
+    for g in (1, CFG.big, CFG.small):  # 1: a whole-frame grid for the quadtree tests
         cell = (SIZE[0] // g, SIZE[1] // g)
         desc = G.desc_size(cell[0])
         metas, descs = [], []
         for si, sc in enumerate(scenes):
-            m, d = G.scene_candidates(sc, cell, desc, CFG)
+            m, d = G.scene_candidates(sc, cell, desc, CFG, CFG.scales_for(g))
             metas.append(np.c_[m, np.full(len(m), si)])
             descs.append(d)
         sets[g] = G.WindowSet(
@@ -175,7 +175,7 @@ def test_cloud_puffs_find_soft_blobs_over_forest_not_paths():
 
 def test_fresh_mode_never_carries_a_window_or_its_ground_over(world):
     scenes, sets = world
-    cfg = G.GeoConfig(**{**G.config_record(CFG), "scales": CFG.scales, "fresh": True})
+    cfg = G.GeoConfig(**{**G.config_record(CFG), "scales": CFG.scales, "motion": "fresh"})
     m = G.GeoMatcher(scenes, sets, cfg, SIZE)
     ft = G.extract(_frame(70), SIZE)
     prev = m.step(ft)
@@ -194,6 +194,64 @@ def test_fresh_mode_never_carries_a_window_or_its_ground_over(world):
         comp.render(cur.cells)
         assert G.agreement(comp.urban, ft.mask)["pixel_agreement"] > 0.75  # still draws the edge
         prev = cur
+
+
+def test_dark_green_water_reads_as_black_and_bright_blue_water_does_not():
+    n = 60
+    img = np.zeros((3, n, n), np.uint8)
+    img[:, :, :30] = np.array([25, 60, 35], np.uint8)[:, None, None]  # dark, green: a reservoir
+    img[:, :, 30:] = np.array([70, 140, 190], np.uint8)[:, None, None]  # bright blue: open sea
+    scl = np.full((n, n), 6, np.uint8)
+    q = np.full((n, n), Quality.CLEAR, np.uint8)
+    lc = G.classify(img, scl, q, np.ones((n, n), np.uint8), CFG)
+    assert lc["d"][:, :25].all() and not lc["d"][:, 35:].any()
+    assert lc["w"][:, 35:].all()
+    # cost for black is the "neither" share: small for dark water, full for bright water
+    assert lc["o"][:, :25].max() <= 0.2 and lc["o"][:, 35:].min() == 1
+
+
+def _cfg(**kw):
+    return G.GeoConfig(**{**G.config_record(CFG), "scales": CFG.scales, **kw})
+
+
+def test_quadtree_keeps_a_uniform_frame_whole_and_splits_at_edges(world):
+    scenes, sets = world
+    cfg = _cfg(coarse=(1,))
+    black = G.extract(Image.new("RGB", SIZE), SIZE)
+    res = G.GeoMatcher(scenes, sets, cfg, SIZE).step(black)
+    assert res.metrics["tiles"] == 1 and res.cells[0].grid == 1  # one window for the frame
+    comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+    comp.render(res.cells)
+    assert G.agreement(comp.urban, black.mask)["pixel_agreement"] > 0.95
+    edge = G.extract(_frame(70), SIZE)
+    res = G.GeoMatcher(scenes, sets, cfg, SIZE).step(edge)
+    assert res.metrics["tiles"] > 1 and min(c.grid for c in res.cells) >= 2
+    comp.render(res.cells)
+    assert G.agreement(comp.urban, edge.mask)["pixel_agreement"] > 0.85
+
+
+def test_drift_pans_kept_windows_then_replaces_them(world):
+    scenes, sets = world
+    cfg = _cfg(motion="drift", drift_frames=(5, 5), repeat_penalty=1.0)  # life 3-5
+    m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+    ft = G.extract(_frame(70), SIZE)
+    comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+    first = m.step(ft)
+    start = {c.box: c.cand for c in first.cells}
+    prev = comp.render(first.cells).copy()
+    nxt = m.step(ft)  # same target: same windows, panned one pixel, so every box changes
+    assert {c.box: c.cand for c in nxt.cells} == start
+    assert all(c.shift == (1.0, 0.0) for c in nxt.cells)
+    img = comp.render(nxt.cells)
+    for c in nxt.cells:
+        x0, y0, x1, y1 = c.box
+        assert (img[y0:y1, x0:x1] != prev[y0:y1, x0:x1]).any()
+    for _ in range(4):  # life is at most 5 frames: every cell has taken a new window
+        last = m.step(ft)
+    assert all(start[c.box] != c.cand for c in last.cells if c.box in start)
+    comp2 = G.GeoCompositor(scenes, sets, cfg, SIZE)
+    comp2.render(last.cells)
+    assert G.agreement(comp2.urban, ft.mask)["pixel_agreement"] > 0.8
 
 
 # -- monitor ---------------------------------------------------------------------------------------

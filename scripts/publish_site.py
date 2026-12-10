@@ -124,7 +124,8 @@ def main() -> int:
         "clip": f"{t['frame_count'] / fps:.0f} s clip · {w} × {h} mosaic · {fps:.0f} fps"
         + (" · with audio" if audio else " · no audio"),
         "engine": manifest["engine"],
-        "fresh": manifest["config"].get("fresh", False),
+        "motion": manifest["config"].get("motion")
+        or ("fresh" if manifest["config"].get("fresh") else "sticky"),
         "videos": videos,
         "stills": [],
     }

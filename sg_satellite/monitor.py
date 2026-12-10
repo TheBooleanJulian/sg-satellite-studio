@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from scipy.ndimage import map_coordinates
 
 from . import boundary, geo
+from .geomosaic import drifted_centre
 from .library import footprint_corners
 
 FONTS = Path(__file__).parent / "assets" / "fonts"
@@ -45,7 +46,8 @@ MAGENTA_INK = (255, 107, 226)
 COVER_LEGEND = (
     ("vegetation", (20, 90, 40)),
     ("built-up", (235, 235, 235)),
-    ("water", (40, 80, 160)),
+    ("dark water", (30, 80, 80)),
+    ("bright water", (40, 80, 160)),
     ("bare ground", (220, 190, 120)),
 )
 FEATURE_MEMORY = 15  # frames before a featured planning area may be featured again
@@ -194,6 +196,7 @@ class Monitor:
         cx, cy, scale, rot, si = ws.meta[cell.cand]
         pw, ph = cell.box[2] - cell.box[0], cell.box[3] - cell.box[1]
         gw, gh = pw * self.cfg.gsd / scale, ph * self.cfg.gsd / scale
+        cx, cy = drifted_centre(cx, cy, rot, scale, cell.shift, self.cfg.gsd)
         return cx, cy, gw, gh, rot, scale, int(si)
 
     def featured(self, fi: FrameInfo, recent=()) -> int:
@@ -206,7 +209,7 @@ class Monitor:
         """
         cells = fi.cells
         area = np.array([(c.box[2] - c.box[0]) * (c.box[3] - c.box[1]) for c in cells], float)
-        water = np.array(COVER_LEGEND[2][1], np.uint8)
+        water = np.array(dict(COVER_LEGEND)["bright water"], np.uint8)
         scores = []
         for i, c in enumerate(cells):
             x0, y0, x1, y1 = c.box
@@ -253,7 +256,7 @@ class Monitor:
         p.paste(lc_img, (PAD + tw + 12, 76))
         for x in (PAD, PAD + tw + 12):
             d.rectangle([x - 1, 75, x + tw, 76 + th], outline=LINE)
-        lx = PAD + tw + 12
+        lx = PAD
         for name, col in COVER_LEGEND:
             d.rectangle([lx, 243, lx + 6, 249], fill=col, outline=LINE)
             d.text((lx + 9, 240), name, font=f["tiny"], fill=MUTED)

@@ -172,6 +172,23 @@ provider-agnostic.
     API would need R2 access keys. So a bigger video is uploaded as 256 MiB byte parts plus a
     `<key>.parts.json` index, and the Worker answers each range by streaming the parts it
     covers into a `FixedLengthStream`. The page still sees one MP4 with byte ranges.
+21. **Drift instead of fresh.** Fresh mode (decision 17) met "no two identical frames" by
+    replacing every window every frame, which flickers at 30 fps in still scenes. Drift keeps a
+    window while its target holds but pans it `drift_px` (1 px) per frame across the ground,
+    in the same screen direction for every cell, so still areas read as a slow flyover. A
+    window is replaced when its target moves (`sticky`), or after it has panned `drift_max_m`
+    (300 m, inside the 300 m cloud margin), with lives staggered per cell (15–60 frames) so
+    replacements trickle instead of landing together; the cell's previous window then costs
+    `repeat_penalty` more. Ground non-overlap is checked on window centres, not drifted ones.
+22. **Quadtree layout.** Grids 1, 2, 4, 8 and 16 cells per side. Each frame, cached top-k
+    costs are refreshed where the target moved, then each cell splits into four only when
+    their mean cost beats its own by `margin` (± `hysteresis` over time). A clean, cloud-free
+    window the size of a 1440 × 1080 frame at 10 m/px (14 km) does not exist, so grid 1 uses
+    3× and 2× magnification and grid 2 uses 2×, 1.5× and 1×; magnified windows are softer,
+    which suits uniform forest or town.
+23. **Dark water.** Water is split by appearance: smoothed brightness under 0.28 and blue −
+    green under −0.04 (vegetation measures about 0.20 and −0.10; most Singapore water 0.25–0.46
+    and −0.02). Dark water costs 0.2 for black, bright water 1 (like built-up land).
 
 ## Dependencies
 

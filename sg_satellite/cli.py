@@ -329,16 +329,19 @@ def cmd_geomosaic(args) -> int:
         if args.scenes
         else sorted(p.name for p in config.scenes_dir().iterdir() if (p / "image.tif").exists())
     )
-    big, _, small = args.layout.partition("a")
+    levels = sorted(int(x) for x in args.layout.split("a"))
+    big, small = (levels[-2], levels[-1]) if len(levels) > 1 else (levels[0], None)
+    motion = "sticky" if args.carryover else args.motion
     cfg = GeoConfig(
         height=args.height,
-        big=int(big),
-        small=int(small) if small else None,
+        big=big,
+        small=small,
+        coarse=tuple(levels[:-2]),
         margin=args.margin,
         sticky=None if args.sticky == "off" else float(args.sticky),
         seam_weight=args.seam_weight,
         date_weight=args.date_weight,
-        fresh=not args.carryover,
+        motion=motion,
     )
     if args.stills:
         frames = [int(x) for x in args.stills.split(",")]
@@ -536,12 +539,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--start", type=float, default=0.0, help="seconds into the source")
     s.add_argument("--duration", type=float, help="seconds (default: to the end)")
     s.add_argument("--height", type=int, default=1080, help="output height; width keeps aspect")
-    s.add_argument("--layout", default="8a16", help="'8' uniform, or '8a16' adaptive 8 -> 16")
+    s.add_argument(
+        "--layout",
+        default="1a2a4a8a16",
+        help="grids of the adaptive quadtree, coarse to fine: '1a2a4a8a16' (default), '8a16', '8'",
+    )
     s.add_argument("--margin", type=float, default=0.04, help="cost gain needed to split")
     s.add_argument(
         "--carryover",
         action="store_true",
-        help="let unchanged cells keep their window (sticky); default: new places every frame",
+        help="same as --motion sticky",
+    )
+    s.add_argument(
+        "--motion",
+        choices=("drift", "sticky", "fresh"),
+        default="drift",
+        help="drift (default): kept windows pan slowly, new ones when the target moves; "
+        "sticky: kept windows stand still; fresh: new windows everywhere every frame",
     )
     s.add_argument(
         "--sticky", default="0.03", help="with --carryover: re-match threshold, or 'off'"

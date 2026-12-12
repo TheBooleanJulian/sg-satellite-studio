@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SG Satellite Studio: Bad Apple!! drawn with Singapore</title>
+<meta name="description" content="Bad Apple!! redrawn with real Sentinel-2 satellite imagery of Singapore: forest for black, built-up land for white, new places every frame.">
+<meta property="og:title" content="SG Satellite Studio">
+<meta property="og:description" content="Bad Apple!! redrawn with real Singapore land cover: forest for black, built-up land for white.">
+<meta property="og:image" content="media/poster.jpg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<script>
+  // Follow the system first, then remember an explicit choice.
+  (function () {
+    var saved = localStorage.getItem("theme");
+    var t = saved || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+<style>
+  /* Julian Unified UI tokens (tbj-brand dist/tokens.css, subset) */
+  :root {
+    color-scheme: dark light;
+    --font-display: "Chakra Petch", "Rajdhani", system-ui, sans-serif;
+    --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+    --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+    --space-5: 24px; --space-6: 32px; --space-7: 48px;
+    --radius-sm: 2px; --radius-md: 6px; --radius-lg: 10px;
+    --control-md: 32px;
+    --dur-fast: 120ms; --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  :root[data-theme="dark"] {
+    --bg: #05060d; --surface: #0b0e1a; --surface-raised: #121629;
+    --line: #262d52; --line-strong: #6370b6;
+    --ink: #e8ecff; --ink-muted: #9ca5d4; --ink-faint: #8089bd;
+    --cyan: #00e5ff; --magenta: #ff2bd6; --cyan-ink: #19e6ff; --magenta-ink: #ff6be2;
+    --cyan-tint: rgba(0, 229, 255, 0.10); --on-accent: #02101a;
+    --glow-cyan: 0 0 0 1px rgba(0, 229, 255, 0.55), 0 0 18px rgba(0, 229, 255, 0.30);
+    --elevation: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f5ff; --surface: #ffffff; --surface-raised: #eaeefc;
+    --line: #cdd4f0; --line-strong: #6c76a8;
+    --ink: #0b1030; --ink-muted: #414a78; --ink-faint: #5a6391;
+    --cyan: #00c8e8; --magenta: #f01fc8; --cyan-ink: #00657d; --magenta-ink: #a8008a;
+    --cyan-tint: rgba(0, 101, 125, 0.08); --on-accent: #02101a;
+    --glow-cyan: 0 0 0 1px rgba(0, 101, 125, 0.60), 0 4px 14px rgba(0, 200, 232, 0.28);
+    --elevation: 0 12px 28px rgba(11, 16, 48, 0.16);
+  }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 15px/24px var(--font-sans); -webkit-font-smoothing: antialiased; }
+  a { color: var(--cyan-ink); }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--cyan-ink); outline-offset: 2px; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 var(--space-5); }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; height: 56px; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: var(--space-3); font: 700 13px/16px var(--font-display); letter-spacing: 0.18em; text-transform: uppercase; }
+  .brand__mark { width: 18px; height: 18px; border-radius: var(--radius-sm); background: linear-gradient(135deg, var(--cyan), var(--magenta)); }
+  .btn { display: inline-flex; align-items: center; gap: var(--space-2); height: var(--control-md); padding: 0 var(--space-4); border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: transparent; color: var(--ink); font: 600 11px/14px var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; cursor: pointer; text-decoration: none; transition: box-shadow var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
+  .btn:hover { border-color: var(--cyan-ink); box-shadow: var(--glow-cyan); }
+
+  .hero { padding: var(--space-7) 0 var(--space-5); }
+  .eyebrow { font: 600 11px/14px var(--font-display); letter-spacing: 0.18em; text-transform: uppercase; color: var(--cyan-ink); margin: 0 0 var(--space-3); }
+  h1 { font: 700 clamp(28px, 4.2vw, 44px)/1.1 var(--font-display); letter-spacing: 0.02em; margin: 0 0 var(--space-4); }
+  .lede { max-width: 720px; color: var(--ink-muted); font-size: 17px; line-height: 27px; margin: 0; }
+  .hairline { height: 1px; margin-top: var(--space-6); background: linear-gradient(90deg, var(--cyan), var(--magenta) 60%, transparent); }
+
+  .tabs { display: flex; gap: var(--space-1); border-bottom: 1px solid var(--line); margin: var(--space-6) 0 var(--space-4); }
+  .tab { position: relative; height: 40px; padding: 0 var(--space-4); background: transparent; border: 0; color: var(--ink-muted); font: 600 11px/14px var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; cursor: pointer; }
+  .tab[aria-selected="true"] { color: var(--ink); }
+  .tab[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: linear-gradient(90deg, var(--cyan), var(--magenta)); }
+
+  .stage { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-3); box-shadow: var(--elevation); }
+  .stage video { display: block; width: 100%; height: auto; border-radius: var(--radius-md); background: #000; }
+  .stage[data-view="monitor"] video { aspect-ratio: 16 / 9; }
+  .stage[data-view="clean"] video { aspect-ratio: 4 / 3; max-height: 78vh; object-fit: contain; }
+  .caption .btn { height: 26px; padding: 0 var(--space-3); }
+  .caption__right { display: flex; align-items: center; gap: var(--space-3); }
+  dl.credits { display: grid; grid-template-columns: minmax(140px, 200px) 1fr; gap: var(--space-2) var(--space-4); margin: 0; }
+  dl.credits dt { font: 600 11px/20px var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-muted); }
+  dl.credits dd { margin: 0; color: var(--ink-muted); }
+  .monitor-list { columns: 2 260px; color: var(--ink-muted); padding-left: 18px; margin: 0; }
+  .monitor-list li { margin-bottom: var(--space-1); }
+  .caption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-3); color: var(--ink-muted); font: 400 12.5px/18px var(--font-mono); }
+  .live { color: var(--magenta-ink); }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); margin: var(--space-5) 0; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-4); }
+  .panel__title { margin: 0 0 var(--space-2); font: 600 11px/14px var(--font-display); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-muted); }
+  .stat { font: 700 26px/32px var(--font-display); letter-spacing: 0.04em; }
+  .stat__unit { font: 500 12px/16px var(--font-mono); color: var(--ink-muted); margin-left: var(--space-1); }
+
+  h2 { font: 600 20px/28px var(--font-display); letter-spacing: 0.04em; margin: var(--space-7) 0 var(--space-3); }
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--space-3); padding: 0; margin: 0; list-style: none; counter-reset: s; }
+  .steps li { counter-increment: s; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-4); color: var(--ink-muted); }
+  .steps li::before { content: "0" counter(s); display: block; font: 500 12px/16px var(--font-mono); color: var(--cyan-ink); margin-bottom: var(--space-2); }
+  .steps b { color: var(--ink); font-weight: 600; }
+
+  .stills { display: grid; gap: var(--space-4); }
+  figure { margin: 0; }
+  figure img { display: block; width: 100%; height: auto; border-radius: var(--radius-md); border: 1px solid var(--line); }
+  figcaption { margin-top: var(--space-2); color: var(--ink-muted); font: 400 12.5px/18px var(--font-mono); }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--space-4); margin: var(--space-3) 0 0; padding: 0; list-style: none; font: 400 12.5px/18px var(--font-mono); color: var(--ink-muted); }
+  .sw { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; border: 1px solid var(--line-strong); vertical-align: -1px; }
+
+  footer { margin: var(--space-7) 0 0; padding: var(--space-5) 0 var(--space-7); border-top: 1px solid var(--line); color: var(--ink-faint); font-size: 13px; line-height: 20px; }
+  footer p { margin: 0 0 var(--space-2); }
+  code, .mono { font-family: var(--font-mono); font-size: 0.92em; }
+</style>
+</head>
+<body>
+<header class="wrap top">
+  <div class="brand"><span class="brand__mark" aria-hidden="true"></span>SG Satellite Studio</div>
+  <button class="btn" id="theme" type="button" aria-label="Switch colour theme">Light</button>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <p class="eyebrow">Geomosaic · Sentinel-2 · Singapore</p>
+    <h1>Bad Apple!! drawn with Singapore's own edges</h1>
+    <p class="lede">Every frame is rebuilt from real satellite views of Singapore, and every frame uses new places. Black is forest and greenery, white is built-up land, and the silhouette's outline is wherever a real tree line meets a real town. The imagery is untouched: no recolouring, no overlay of the animation, only windows cut from the satellite scenes, each labelled with the planning area it shows.</p>
+    <div class="hairline" aria-hidden="true"></div>
+  </section>
+
+  <div class="tabs" role="tablist" aria-label="Video view">
+    <button class="tab" role="tab" id="tab-monitor" aria-selected="true" aria-controls="stage">Monitor</button>
+    <button class="tab" role="tab" id="tab-clean" aria-selected="false" aria-controls="stage">Clean mosaic</button>
+  </div>
+  <div class="stage" id="stage" data-view="monitor" role="tabpanel">
+    <video id="player" poster="media/poster.jpg" autoplay muted loop playsinline controls preload="auto"></video>
+    <div class="caption">
+      <span id="clip-info">10 s clip</span>
+      <span class="caption__right"><span class="live" id="dates"></span><button class="btn" id="sound" type="button" aria-pressed="false">Sound on</button></span>
+    </div>
+  </div>
+
+  <div class="stats" id="stats" aria-live="polite"></div>
+
+  <h2>What the monitor shows</h2>
+  <ul class="monitor-list">
+    <li>Frame number and time in the original video</li>
+    <li>The original silhouette beside what the satellite mapped in the chosen windows: vegetation, built-up, water and bare ground</li>
+    <li>Match: the share of pixels where built-up land falls on white and greenery on black</li>
+    <li>A map of Singapore with every window in the frame, and every place used so far</li>
+    <li>The featured window (a big one the silhouette's edge runs through, a different place each time): place, coordinates, capture date, view width, rotation, zoom, satellite and scene cloud cover, and a local map</li>
+    <li>The frame's window count, dates, view sizes and built-up vs white shares</li>
+  </ul>
+
+  <h2>How a frame is made</h2>
+  <ol class="steps">
+    <li><b>Read the frame.</b> The source frame becomes a white-share map and an edge map, on a 4:3 canvas like the original, so there are no bars.</li>
+    <li><b>Map the land.</b> Sentinel-2's scene classification sorts every 10 m pixel into vegetation, built-up, water or bare sand.</li>
+    <li><b>Search the island.</b> About 800,000 candidate windows (every position, 16 rotations, four zoom levels, four dates) are scored on how well their land cover traces the silhouette, edges counted triple.</li>
+    <li><b>Lay out blocks.</b> An 8 × 8 grid of big blocks; a block splits into four smaller ones only where that clearly draws the edge better.</li>
+    <li><b>Never carry over.</b> Every frame takes new windows, none on ground shown in the previous frame, and no two windows in a frame overlap. Neighbours prefer the same date and continuing land cover.</li>
+  </ol>
+
+  <h2>Stills</h2>
+  <p class="lede" style="font-size:15px">Source frame, the land cover of the chosen windows, and the satellite render.</p>
+  <ul class="legend">
+    <li><span class="sw" style="background:rgb(20,90,40)"></span>vegetation</li>
+    <li><span class="sw" style="background:rgb(235,235,235)"></span>built-up</li>
+    <li><span class="sw" style="background:rgb(40,80,160)"></span>water</li>
+    <li><span class="sw" style="background:rgb(220,190,120)"></span>bare ground</li>
+  </ul>
+  <div class="stills" id="stills"></div>
+
+  <h2>Credits</h2>
+  <dl class="credits">
+    <dt>Song</dt><dd>"Bad Apple!!" feat. nomico, Alstroemeria Records (arrangement: Masayoshi Minoshima), from the Touhou Project theme by ZUN / Team Shanghai Alice.</dd>
+    <dt>Shadow-art PV</dt><dd>Anira (あにら), 2009. Frames and audio taken from the upload at <a href="https://youtu.be/FtutLA63Cp8">youtu.be/FtutLA63Cp8</a>.</dd>
+    <dt>Satellite imagery</dt><dd>Contains modified Copernicus Sentinel data <span id="years">2023–2026</span>. Sentinel-2 L2A true colour and Scene Classification Layer (ESA), via Element 84 Earth Search on the AWS Open Data registry.</dd>
+    <dt>Place names and map</dt><dd>Master Plan 2019 Planning Area Boundary (No Sea), Urban Redevelopment Authority, from data.gov.sg under the Singapore Open Data Licence v1.0.</dd>
+    <dt>Type</dt><dd>Chakra Petch (Cadson Demak), IBM Plex Sans (IBM), JetBrains Mono (JetBrains), under the SIL Open Font License 1.1.</dd>
+    <dt>Inspired by</dt><dd>Other "Bad Apple!! but every frame is a real place" videos, including those by ふかしぎれんだらー, 冷めた茶 and Satellite Shadows.</dd>
+    <dt>Made by</dt><dd><a href="https://github.com/TheBooleanJulian/sg-satellite-studio">sg-satellite-studio</a> by TheBooleanJulian. A non-commercial fan study; the song and the silhouettes belong to their creators.</dd>
+  </dl>
+</main>
+
+<footer class="wrap">
+  <p>Contains modified Copernicus Sentinel data. Bad Apple!! © Alstroemeria Records; original theme © ZUN / Team Shanghai Alice; PV by Anira.</p>
+</footer>
+
+<script>
+  var root = document.documentElement, themeBtn = document.getElementById("theme");
+  function syncTheme() { themeBtn.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark"; }
+  themeBtn.addEventListener("click", function () {
+    var t = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", t); localStorage.setItem("theme", t); syncTheme();
+  });
+  syncTheme();
+
+  var player = document.getElementById("player"), stage = document.getElementById("stage");
+  var soundBtn = document.getElementById("sound"), videos = null;
+
+  // Full-quality MP4s live in R2; the Worker serves them with byte ranges.
+  function load(spec, at) {
+    player.src = "media/" + spec.file;
+    seek(at);
+  }
+  function seek(at) {
+    if (!at) { player.play().catch(function () {}); return; }
+    player.addEventListener("loadedmetadata", function () { player.currentTime = at; player.play().catch(function () {}); }, { once: true });
+  }
+  function show(view) {
+    if (!videos || !videos[view]) return;
+    var at = player.currentTime || 0;
+    stage.dataset.view = view;
+    player.poster = view === "monitor" ? "media/poster.jpg" : "media/poster-clean.jpg";
+    document.querySelectorAll(".tab").forEach(function (b) { b.setAttribute("aria-selected", String(b.id === "tab-" + view)); });
+    load(videos[view], at);
+  }
+  ["monitor", "clean"].forEach(function (v) {
+    document.getElementById("tab-" + v).addEventListener("click", function () { if (stage.dataset.view !== v) show(v); });
+  });
+  soundBtn.addEventListener("click", function () {
+    player.muted = !player.muted;
+    if (!player.muted) player.play().catch(function () {});
+  });
+  player.addEventListener("volumechange", function () {
+    soundBtn.textContent = player.muted ? "Sound on" : "Sound off";
+    soundBtn.setAttribute("aria-pressed", String(!player.muted));
+  });
+
+  function stat(title, value, unit) {
+    return '<div class="panel"><p class="panel__title">' + title + '</p><span class="stat">' + value + '</span>' + (unit ? '<span class="stat__unit">' + unit + '</span>' : "") + "</div>";
+  }
+  fetch("media/summary.json").then(function (r) { return r.json(); }).then(function (s) {
+    videos = s.videos;
+    if (!videos.monitor) { document.getElementById("tab-monitor").hidden = true; show("clean"); } else show("monitor");
+    document.getElementById("stats").innerHTML =
+      stat("Match", (s.mean_pixel_agreement * 100).toFixed(1), "% pixels") +
+      stat("Windows per frame", Math.round(s.mean_tiles), "avg") +
+      stat("Distinct windows", s.distinct_windows.toLocaleString(), "in clip") +
+      stat("Places", s.places, "planning areas") +
+      stat("Carried over", s.mean_carried_over, "windows/frame");
+    if (s.dates) {
+      document.getElementById("dates").textContent = "scenes " + s.dates.join(" · ");
+      var y = s.dates.map(function (d) { return d.slice(0, 4); });
+      document.getElementById("years").textContent = y[0] === y[y.length - 1] ? y[0] : y[0] + "–" + y[y.length - 1];
+    }
+    if (s.clip) document.getElementById("clip-info").textContent = s.clip;
+    document.getElementById("stills").innerHTML = (s.stills || []).map(function (f) {
+      return '<figure><img loading="lazy" src="media/' + f.file + '" alt="Frame ' + f.frame + ': source, land cover and satellite render side by side" width="2160" height="540"><figcaption>frame ' + f.frame + " · " + f.tiles + " windows · pixel agreement " + (f.pixel_agreement * 100).toFixed(1) + "%</figcaption></figure>";
+    }).join("");
+  }).catch(function () {});
+</script>
+</body>
+</html>

@@ -2,6 +2,78 @@
 
 ## Unreleased
 
+### Fixed (big tiles, 2026-12-12)
+- Big tiles no longer show poorly matched windows. The layout kept a quarter tile whole on the
+  cost of its best window, but hop then gave it one far down the list (over the full render:
+  best 0.06, shown 0.22 on average; airfields, sand and pale reservoirs in black areas).
+  Coarse cells now pick first, and a cell above the finest grid whose window costs more than
+  `big_max_cost` (0.10, or `big_slack` 0.03 above its best) splits for that frame. 0:40–0:50:
+  quarter tiles 0.07, pixel agreement 0.947, no tile over 35% wrong.
+- The fallback for a cell whose candidate list is used up is vectorised (batched cost rows,
+  partial sort, array overlap check): the slowest stretch went from 10 s to 2.6 s a frame.
+
+### Changed (hop, quadtree, dark water, 2026-12-11)
+- Motion `hop` is the new video default (`--motion hop|sticky|fresh`; `--carryover` =
+  sticky). Every cell still changes every frame, but never back to a window it showed in its
+  last 8 frames, and it prefers a window a neighbouring cell showed last frame and one whose
+  mean colour is close to the window it replaces. Still scenes reshuffle similar views instead
+  of flashing all-new ones (`fresh`, every window new and off the previous frame's ground,
+  flickered at 30 fps). A panning `drift` mode was tried and dropped (Julian: no panning).
+- Layout is a quadtree over 1, 2, 4, 8 and 16 cells per side (`--layout 1a2a4a8a16`, the
+  default). A cell splits only where four smaller windows fit clearly better, so a uniform
+  black or white frame is one or a few big windows instead of 64 mixed ones. Grids 1 and 2
+  use magnified windows (3×/2× and 2×/1.5×/1×) because no clean 14 km window exists.
+- Land cover lc-5: water as dark and green as vegetation (`dark water`) stays acceptable for
+  black (cost 0.2); bright or blue water now counts as fully wrong for black (was 0.5). The
+  monitor's land-cover legend shows both kinds.
+
+### Added (full length, 2026-12-10)
+- `geomosaic --replay`: join segment manifests (rendered in parallel) into one video with
+  continuous audio, monitor state and window table, without matching again. Window rows carry
+  `cand`, their index in the window set.
+- Videos over wrangler's 300 MB limit are uploaded to R2 as 256 MiB parts plus an index; the
+  Worker joins them per range request.
+
+### Added (monitor and fresh frames, 2026-12-10)
+- No carry-over (`fresh`, default for `geomosaic` videos): every frame takes new windows
+  everywhere, and none on ground shown in the previous frame (the previous frame's windows block
+  their ground for one frame). `--carryover` brings back sticky cells.
+- Monitor video `<stem>.monitor.mp4` (1920×1080, with audio): the mosaic with each window's
+  place name (URA planning area) as a faint corner label, plus a data and map panel. The panel
+  shows frame and time, the original beside the land cover the windows show (vegetation,
+  built-up, water, bare ground, with a legend), match, a Singapore map of this
+  frame's windows and all places so far, and a featured window (place, coordinates, capture
+  date, view width, rotation, zoom, satellite, scene cloud, local map). It also shows the
+  frame's dates, view sizes, built-up vs white shares, carry-over count and credits.
+  The featured window is a big one the silhouette's outline crosses, with mixed land cover and
+  little water, and not a planning area featured in the last 15 frames, so it is no longer
+  almost always a water-catchment forest block. It is marked on the panel map only, not on
+  the mosaic.
+- Manifest window rows carry `place`; frames carry `carried_over`.
+- Brand fonts vendored under `sg_satellite/assets/fonts/` (SIL OFL 1.1).
+- Showcase: the monitor and clean videos at full quality with audio, stored in the R2 bucket
+  `sg-satellite-studio-media` and served by the Worker with byte ranges to a plain `<video>`.
+  `publish_site.py` uploads them with `wrangler r2 object put`. Full credits are on the page.
+
+### Added (geo-v1, 2026-12-09)
+- `geomosaic`: a land-cover engine that draws the animation with real Singapore edges. Black
+  becomes vegetation and white becomes built-up land, using whole windows of untouched Sentinel-2
+  imagery whose own land-cover boundary follows the silhouette (no tone change, no overlay).
+  - Frame extraction step: white-share map, mask, edge map and dominant colours per frame.
+  - Land cover from the Sentinel-2 SCL (urban, vegetation, water, bare sand).
+  - Candidate windows over every clean position, 16 rotations and 4 zoom-outs of every scene,
+    cached under `data/processed/geomosaic/`.
+  - Adaptive layout: an 8×8 grid whose blocks split into 16×16 cells only where that fits the
+    edge clearly better, with hysteresis over time.
+  - Windows never overlap on the ground; a seam pass prefers neighbours' dates and continuing
+    land cover; sticky cells keep a window until its part of the frame changes.
+  - Big windows use a stricter cloud rule, including a detector for small puffs the SCL misses.
+  - Output keeps the source aspect (1440×1080 for Bad Apple!!): no letterbox bars.
+  - Manifest `sgs-geomosaic-manifest/1`: a window table (scene, date, centre, rotation, scale,
+    ground size) and per frame the layout boxes with window indices and metrics.
+- `site/`: static showcase page (Unified UI) for a Cloudflare Worker, filled by
+  `scripts/publish_site.py`.
+
 ### Changed (match-v3, 2026-12-09)
 - Light target areas now take built-up ground (housing estates, roofs, industrial blocks)
   instead of reclaimed sand: target white maps to the library's 80th luma percentile (was 98th),

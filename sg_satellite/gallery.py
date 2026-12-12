@@ -45,12 +45,21 @@ def _summary(path: Path) -> str:
     except (OSError, ValueError):
         return ""
     s = data.get("summary")
+    fr = (data.get("frames") or [{}])[0].get("metrics", {})
+    if data.get("schema", "").startswith("sgs-geomosaic"):
+        if s:
+            return (
+                f"geomosaic · {s['frames']} frames · pixel agreement {s['mean_pixel_agreement']} · "
+                f"{s['mean_tiles']} windows/frame · {s['distinct_windows']} distinct"
+            )
+        return (
+            f"geomosaic · pixel agreement {fr.get('pixel_agreement')} · {fr.get('tiles')} windows"
+        )
     if s:  # animation
         return (
             f"{s['frames']} frames · layout r {s['mean_layout_correlation']} · "
             f"{s['distinct_tiles']} tiles · {s['mean_tile_changes']} tile changes/frame"
         )
-    fr = (data.get("frames") or [{}])[0].get("metrics", {})
     if fr:
         return f"layout r {round(fr.get('layout_correlation') or 0, 3)}"
     return ""

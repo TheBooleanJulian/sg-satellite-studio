@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed (big tiles, 2026-12-12)
+- Big tiles no longer show poorly matched windows. The layout kept a quarter tile whole on the
+  cost of its best window, but hop then gave it one far down the list (over the full render:
+  best 0.06, shown 0.22 on average; airfields, sand and pale reservoirs in black areas).
+  Coarse cells now pick first, and a cell above the finest grid whose window costs more than
+  `big_max_cost` (0.10, or `big_slack` 0.03 above its best) splits for that frame. 0:40–0:50:
+  quarter tiles 0.07, pixel agreement 0.947, no tile over 35% wrong.
+- The fallback for a cell whose candidate list is used up is vectorised (batched cost rows,
+  partial sort, array overlap check): the slowest stretch went from 10 s to 2.6 s a frame.
+
 ### Changed (hop, quadtree, dark water, 2026-12-11)
 - Motion `hop` is the new video default (`--motion hop|sticky|fresh`; `--carryover` =
   sticky). Every cell still changes every frame, but never back to a window it showed in its

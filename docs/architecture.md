@@ -191,6 +191,12 @@ provider-agnostic.
 23. **Dark water.** Water is split by appearance: smoothed brightness under 0.28 and blue −
     green under −0.04 (vegetation measures about 0.20 and −0.10; most Singapore water 0.25–0.46
     and −0.02). Dark water costs 0.2 for black, bright water 1 (like built-up land).
+24. **Big tiles pick first and split when short.** The layout judges a cell by its best
+    window, but hop, the ground rule and the other cells decide which window it gets. Big
+    cells have few good windows (a quarter tile needs kilometres of clean forest), so they are
+    assigned before smaller ones, and one left with a window over `big_max_cost` (0.10, or
+    0.03 above its best) splits for the frame. A uniform frame still gets big tiles when good
+    ground is available, never a badly matched one.
 
 ## Dependencies
 

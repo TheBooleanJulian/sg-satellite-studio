@@ -230,6 +230,28 @@ def test_quadtree_keeps_a_uniform_frame_whole_and_splits_at_edges(world):
     assert G.agreement(comp.urban, edge.mask)["pixel_agreement"] > 0.85
 
 
+def test_big_tiles_split_rather_than_show_a_poor_window(world):
+    scenes, sets = world
+    black = G.extract(Image.new("RGB", SIZE), SIZE)
+    for cap, slack in ((0.10, 0.03), (-1.0, -1.0)):  # the default, and "no big window fits"
+        cfg = _cfg(coarse=(1,), motion="hop", big_max_cost=cap, big_slack=slack)
+        m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+        finest = m.levels[-1]
+        last: set = set()
+        for _ in range(6):  # a still black stretch
+            res = m.step(black)
+            now = {(c.box, c.grid, c.cand) for c in res.cells}
+            assert not now & last  # splitting never re-shows last frame's window in a cell
+            last = now
+            for c in res.cells:
+                if c.grid != finest:
+                    best = float(m.costs[(c.grid, m.boxes[c.grid].index(c.box))][1][0])
+                    assert c.cost <= max(cap, best + slack) + 1e-6
+        if cap < 0:  # every big tile split down to the finest grid
+            assert {c.grid for c in res.cells} == {finest}
+            assert res.metrics["tiles"] == len(m.boxes[finest])
+
+
 def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
     cfg = _cfg(motion="hop", hop_memory=4)

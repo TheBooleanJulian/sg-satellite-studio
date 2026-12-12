@@ -90,6 +90,10 @@ class GeoConfig:
     margin: float = 0.04  # split when the small cells' mean cost beats the big cell's by this
     hysteresis: float = 0.01  # a split/merge must beat the margin by this to flip over time
     uniform_max_cost: float = 0.08  # an all-black or all-white cell stays whole up to this cost
+    # a cell above the finest grid whose assigned window costs more than this (and more than
+    # ``big_slack`` above its best window) splits for the frame: no badly matched big tiles
+    big_max_cost: float | None = 0.10
+    big_slack: float = 0.03
     rot_step: float = 22.5
     scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
     budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
@@ -441,6 +445,22 @@ class Occupancy:
                         return False
         return True
 
+    def free_many(self, x: np.ndarray, y: np.ndarray, r: np.ndarray, exclude=None) -> np.ndarray:
+        """``free`` for many discs at once (same neighbouring-bin rule)."""
+        held = [
+            (*v, b) for b, d in self.bins.items() for k, v in d.items() if k != exclude
+        ]  # fmt: skip
+        if not held:
+            return np.ones(len(x), bool)
+        ux, uy, ur, ub = (np.array(a) for a in zip(*held, strict=True))
+        ub = np.array(list(ub)).reshape(-1, 2)
+        bx, by = np.floor_divide(x, self.bin).astype(int), np.floor_divide(y, self.bin).astype(int)
+        near = (np.abs(bx[:, None] - ub[None, :, 0]) <= 1) & (
+            np.abs(by[:, None] - ub[None, :, 1]) <= 1
+        )
+        hit = (x[:, None] - ux) ** 2 + (y[:, None] - uy) ** 2 < (r[:, None] + ur) ** 2
+        return ~(near & hit).any(1)
+
     def add(self, key, x, y, r) -> None:
         self.remove(key)
         b = self._b(x, y)
@@ -673,7 +693,7 @@ class GeoMatcher:
             self._hop_scores(todo, prev)
         for key in todo:
             self._release(key)
-        self._assign(todo, prev)
+        self._assign_levels(todo, prev, hop)
         t1 = time.perf_counter()
         seam_moves = self._seams(set(todo), prev)
         for key in ghosts:
@@ -733,6 +753,39 @@ class GeoMatcher:
             out[idx == prev[key]] -= self.cfg.stay_bonus
         return out
 
+    def _assign_levels(self, todo: dict, prev: dict, hop: bool) -> None:
+        """Assign the coarsest cells first (they have the fewest good windows, and small cells
+        would otherwise take their ground). A big cell left with a poor window splits into its
+        layout below for this frame. Updates ``todo`` in place to the cells actually matched."""
+        cfg = self.cfg
+        finest = self.levels[-1]
+        for g in self.levels:
+            batch = {k: v for k, v in todo.items() if k[0] == g}
+            if not batch:
+                continue
+            self._assign(batch, prev)
+            if g == finest or cfg.big_max_cost is None:
+                continue
+            for key in batch:
+                cell = self.cells.get(key)
+                best = float(self.costs[key][1][0])
+                if cell is None or cell.cost <= max(cfg.big_max_cost, best + cfg.big_slack):
+                    continue
+                self._release(key)
+                del todo[key]
+                self.split[key] = True
+                new = {}
+                for kid in self.kids(key):
+                    for k in self._layout(kid, False)[1]:
+                        new[k] = self.costs[k]
+                        hist = self.history.get(k) if hop else None
+                        if hist:  # it was on screen last frame: same no-repeat rules
+                            adj = np.zeros(len(new[k][0]))
+                            adj[np.isin(new[k][0], hist)] += cfg.hop_repeat
+                            adj[new[k][0] == hist[-1]] = np.inf
+                            self.adjust[k] = adj
+                todo.update(new)
+
     def _assign(self, todo: dict, prev: dict) -> None:
         """Greedy over (cell, candidate) pairs by adjusted cost (see ``_delta``)."""
         pairs = []
@@ -745,16 +798,42 @@ class GeoMatcher:
                 continue
             if key not in self.cells and self._free(key, key[0], c):
                 self._new_cell(key, c, cost, todo[key])
-        for key in [k for k in todo if k not in self.cells]:  # top-k exhausted: full row
-            _, _, t, e = todo[key]
-            row = self.sets[key[0]].cost(t[None], e[None], self.cfg.edge_weight)[0]
-            banned = (
-                {self.history[key][-1]} if key in self.adjust and self.history.get(key) else set()
-            )
-            for c in np.argsort(row, kind="stable"):
-                if int(c) not in banned and self._free(key, key[0], int(c)):
-                    self._new_cell(key, int(c), float(row[c]), todo[key])
-                    break
+        missing = [k for k in todo if k not in self.cells]  # top-k exhausted: full rows
+        rows = {}
+        for g in sorted({k[0] for k in missing}):
+            keys = [k for k in missing if k[0] == g]
+            for s in range(0, len(keys), 16):  # one matmul per 16 cells, not one per cell
+                part = keys[s : s + 16]
+                t = np.stack([todo[k][2] for k in part])
+                e = np.stack([todo[k][3] for k in part])
+                rows.update(zip(part, self.sets[g].cost(t, e, self.cfg.edge_weight), strict=True))
+        for key in missing:
+            row = rows[key]
+            banned = self.history[key][-1] if key in self.adjust and self.history.get(key) else -1
+            c = self._best_free(key, row, banned)
+            if c is not None:
+                self._new_cell(key, c, float(row[c]), todo[key])
+
+    def _best_free(self, key, row: np.ndarray, banned: int) -> int | None:
+        """Lowest-cost window (stable order) that is free on the ground and not ``banned``."""
+        ws = self.sets[key[0]]
+        radius = 0.3 * ws.cell_px[0] * self.cfg.gsd / ws.meta[:, 2]
+        step = 20_000
+
+        def orders():
+            if len(row) > 2 * step:  # usually a free window is among the best few: sort those
+                head = np.argpartition(row, step)[:step]
+                yield head[np.lexsort((head, row[head]))]
+            yield np.argsort(row, kind="stable")  # only when none of those is free
+
+        for order in orders():
+            for s in range(0, len(order), 2_000):  # small chunks: a free one is usually early
+                c = order[s : s + 2_000]
+                ok = self.occ.free_many(ws.meta[c, 0], ws.meta[c, 1], radius[c], exclude=key)
+                ok &= c != banned
+                if ok.any():
+                    return int(c[np.argmax(ok)])
+        return None
 
     def _new_cell(self, key, c: int, cost: float, entry) -> None:
         idx, val, t, _ = entry

@@ -1,84 +1,80 @@
 # Handover
 
-State on 2026-12-11. The geomosaic engine (geo-v1) is on `feature/geomosaic` (PR #5 into `dev`,
-not merged). The full-length video (6,572 frames, 219 s, with audio and the data/map monitor)
-is live at https://sg-satellite-studio.thebooleanjulian.dev, with its videos in R2. Background:
-[docs/poc-report.md](docs/poc-report.md) and decisions 13–20 in
-[docs/architecture.md](docs/architecture.md).
+State on 2026-12-13. The geomosaic engine is merged to `main` as 0.2.0. The live site,
+https://sg-satellite-studio.thebooleanjulian.dev, still plays the **v1** full-length render
+(fresh motion, 2026-12-10). Its videos are in R2 and are uploaded by hand, so merging changed
+nothing there. The **v3** render (hop motion, quadtree, big-tile split) is local and waiting
+for Julian's go-ahead to publish. Background: [docs/poc-report.md](docs/poc-report.md) and
+decisions 13–24 in [docs/architecture.md](docs/architecture.md).
 
 ## Julian's next steps
-- [ ] Watch the v2 (hop) previews: `output/geo/v2/open.monitor.mp4` (0:00, the black opening) and
-      `output/geo/v2/clip30.monitor.mp4` (0:30, same span as the old live clip)
-- [ ] If the previews are right, say so and the full render (~4 h) starts; then judge it,
-      say whether to publish it to R2, and decide which local files to delete
+- [ ] Watch `output/geo/full3/bad-apple.monitor.mp4` (v3, full length) and say whether to
+      publish it (command below; replaces the live v1 videos in R2)
+- [ ] Decide which local files to delete (table below)
 - [ ] Delete the stale window-set caches (see "Disk") whenever convenient
-- [ ] Merge PR #5 into `dev` once the render is satisfactory
 
-## Full-length render (2026-12-10)
+## Renders
 
-| | |
-|---|---|
-| Frames | 6,572 (219 s, 30 fps, 1440 × 1080 mosaic, monitor 1920 × 1080) |
-| Pixel agreement | 0.869 mean |
-| Distinct windows | 51,114 |
-| Windows per frame | 115.6 mean (46.8 big) |
-| Matching | ~11 s per frame per process; one process uses ~3 cores and ~3.8 GB |
-| Wall time | 4 segments, 2 at a time (RAM is the limit): ~11 h, then a ~1 h `--replay` join |
-| Carry-over | 0, except one frame at two segment joins (frame 1650: 12 windows, 4950: 14) |
-| R2 | monitor 1,254 MiB, clean 1,041 MiB (CRF 21), each 5 parts of 256 MiB + `.parts.json` |
+| | v1 (live) | v2 (hop) | v3 (big-tile split) |
+|---|---|---|---|
+| Folder | `output/geo/full` | `output/geo/full2` | `output/geo/full3` |
+| Motion | fresh | hop | hop |
+| Pixel agreement | 0.869 | 0.902 | **0.935** |
+| White IoU | — | 0.722 | **0.797** |
+| Tiles per frame | 115.6 | 113.5 | 177.5 (19.5 big) |
+| Distinct windows | 51,114 | 44,128 | 48,591 |
+| Tiles > 35% wrong | — | 189 (0.03%) | 130 of 1.17 M (0.01%) |
+| Quarter tiles > 15% wrong | — | 1,176 of 2,236 | 1 of 1,669 |
+| Carry-over | 1 frame at 2 segment joins | 0 | 0 |
+| Wall time | ~12 h (4 segments + join) | 6.3 h | 18.6 h (9.3 s a frame) |
 
-How it was made (from the repo root, with the `.venv` Python):
+v3 is slower because poorly matched big tiles now split, giving more small tiles. More of
+those use up their candidate lists, so the full-row fallback runs more often. The fallback
+is vectorised (decision 24), and dense stretches still take about 10 s a frame.
+
+Publish v3 (from the repo root, with the `.venv` Python), then check range requests on
+`/media/monitor.mp4`:
 ```bash
-sh output/geo/full/run_segments.sh        # 4 segments, --no-monitor --no-comparison --no-audio
-python -m sg_satellite.cli geomosaic --name bad-apple --no-comparison \
-  --replay output/geo/full/seg0.manifest.json,...,output/geo/full/seg3.manifest.json \
-  --output output/geo/full/bad-apple.mp4
-python scripts/publish_site.py output/geo/full/bad-apple.mp4 --stills output/geo/stills
+python scripts/publish_site.py output/geo/full3/bad-apple.mp4 --stills output/geo/stills
 cd site && npx wrangler deploy
 ```
 
-## Known problems (Julian's review, 2026-12-11)
-1. **Flicker.** In fully (or mostly) black or white stretches, every tile changes every frame
-   to satisfy the no-carry-over rule. At 30 fps that flicker is hard on the eyes.
-2. **Blue water reads wrong.** Black is drawn with vegetation, but water scores half a mismatch
-   for black, so when vegetation runs short (fresh mode bans the previous frame's ground) bright
-   blue sea fills black areas. Frame 17 (the opening black screen) does not read as black at
-   all. Water that is as dark and green as vegetation is fine; bright blue water is not.
-3. **Too many tiles in uniform frames.** A uniform black or white frame is still cut into 64+
-   badly matched windows. A few big windows of one land cover (down to one window for the
-   whole frame) would read better.
+Re-render v3 (one process, ~3 cores, ~4 GB):
+```bash
+python -m sg_satellite.cli geomosaic --name bad-apple --no-comparison \
+  --output output/geo/full3/bad-apple.mp4
+```
 
-## v2 engine (2026-12-11): fixes for the three problems
-- **Flicker:** motion `hop` (default; Julian chose a mix of "tiles hop to neighbours" and
-  "fresh but look-alike", 2026-12-11, after rejecting panning). Every cell changes every frame,
-  never back to a window from its last 8 frames, preferring a neighbour's last window and one
-  with a similar mean colour.
-- **Blue water:** land cover lc-5 splits water. Dark green water still counts as black (cost
-  0.2); bright blue water counts as wrong for black.
-- **Too many tiles:** quadtree layout over 1, 2, 4, 8, 16 cells per side. An all-black or
-  all-white cell stays whole while its best window is at most 8% wrong. The black opening is
-  now 4 big forest windows (no clean 14 km window is pure forest: the best is 19% wrong).
-- Previews: 0:00 → 0.910 agreement, 0:30 → 0.899; ~2 s per frame (cached costs), so the full
-  length is one ~4 h process with no segment joins.
+## Julian's review history
+- 2026-12-11, v1: (1) flicker in still black/white stretches; (2) bright blue water drawn as
+  black; (3) too many tiles in uniform frames. Fixed in v2 by hop motion, lc-5 dark water
+  and the quadtree.
+- 2026-12-12, v2: some frames had a giant quarter tile that matched badly (airfield, sand,
+  pale reservoir in black areas). Cause: the layout judged a big cell by its best window, but
+  hop gave it one far down the list (best 0.06, shown 0.22 on average). Fixed in v3: big
+  cells pick first and split when left with a window over 0.10.
 
 ## Local files (all git-ignored)
 
 | Path | Size | What it is | Keep? |
 |---|---|---|---|
-| `output/geo/full/seg*.manifest.json` | 41 MB | Every frame's chosen windows: the 21 h of matching. `--replay` rebuilds both videos from them in ~1 h | Keep until the next render replaces them |
-| `output/geo/full/seg*.mp4` | 1.5 GB | Each segment's clean video (no audio, no monitor); only a by-product of matching | Delete |
-| `output/geo/full/bad-apple.*` | 3.3 GB | Full-quality masters (CRF 18) + joined manifest, posters | Keep to republish without re-joining |
-| `output/geo/full/publish/` | 2.3 GB | The CRF 21 encodes uploaded to R2; `publish_site.py` re-creates them | Delete |
-| `output/geo/publish/` | 122 MB | Same, for the old 10 s clip (no longer in R2) | Delete |
-| `output/geo/clip.*` | ~200 MB | The 10 s clip from 0:30, replaced by the full video | Optional |
-| `output/geo/probe.*`, `test1s.*`, `wdev*.log`, `*check*`, `cloudtest.png`, `cmp*.jpg` | ~45 MB | One-off checks | Delete |
-| `output/exp/` | ~3 GB | Caches and images from experiments before geo-v1; nothing reads them | Delete |
+| `output/geo/full3/` | 3.1 GB | v3 masters (CRF 18) + manifest | Keep: the next publish |
+| `output/geo/full2/` | 3.2 GB | v2 masters + manifest + scan results | Delete once v3 is approved |
+| `output/geo/full/seg*.manifest.json` | 41 MB | v1 segment manifests (`--replay`) | Delete once v3 is live |
+| `output/geo/full/seg*.mp4` | 1.5 GB | v1 segment videos, a by-product | Delete |
+| `output/geo/full/bad-apple.*` | 3.3 GB | v1 masters (the live videos' source) | Delete once v3 is live |
+| `output/geo/full/publish/` | 2.3 GB | v1 CRF 21 encodes in R2 | Delete |
+| `output/geo/publish/` | 122 MB | old 10 s clip encodes | Delete |
+| `output/geo/hop/`, `v2/`, `v3/` | ~630 MB | 10 s previews of each engine step | Delete |
+| `output/geo/clip.*` | ~200 MB | old 10 s clip from 0:30 | Optional |
+| `output/geo/probe.*`, `test1s.*`, `wdev*.log`, `*check*`, `cloudtest.png`, `cmp*.jpg` | ~45 MB | one-off checks | Delete |
+| `output/exp/` | ~3 GB | pre-geo-v1 experiment caches | Delete |
 
 ## Disk
-`data/processed/geomosaic/` holds window-set caches keyed by land-cover version and settings.
-The current ones end in `cc4aae3c78dd` (8 × 8) and `915e1901fae7` (16 × 16), `.npz` + `.json`.
-The other ~1.8 GB are stale. A land-cover change (bumping `LANDCOVER_VERSION`) makes new ones;
-missing caches are rebuilt (~8 min per grid).
+`data/processed/geomosaic/` (2.8 GB) holds window-set caches keyed by land-cover version and
+settings. The current (lc-5) ones are `set_1_…_b4241cee1090`, `set_2_…_f5278dfad89d`,
+`set_4_…_3c4e88e916b7`, `set_8_…_2a76e4a68c43` and `set_16_…_4ff31162d267` (`.npz` + `.json`,
+~570 MB). The other ~2.2 GB are stale. Missing caches are rebuilt (~4 min per grid).
 
 ## Reproduce locally
 ```bash
@@ -86,5 +82,5 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/Scripts/python.exe 
 .venv/Scripts/python.exe -m sg_satellite.cli ingest --max-scenes 4 --max-cloud 15
 .venv/Scripts/python.exe -m sg_satellite.cli fetch-video --url "https://youtu.be/FtutLA63Cp8" --name bad-apple
 .venv/Scripts/python.exe -m sg_satellite.cli extract-frames --name bad-apple
-.venv/Scripts/python.exe -m sg_satellite.cli geomosaic --name bad-apple --start 30 --duration 10 --output output/geo/clip.mp4
+.venv/Scripts/python.exe -m sg_satellite.cli geomosaic --name bad-apple --start 40 --duration 10 --output output/geo/clip40.mp4
 ```

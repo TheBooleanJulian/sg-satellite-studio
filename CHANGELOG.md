@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-13
+
 ### Fixed (big tiles, 2026-12-12)
 - Big tiles no longer show poorly matched windows. The layout kept a quarter tile whole on the
   cost of its best window, but hop then gave it one far down the list (over the full render:

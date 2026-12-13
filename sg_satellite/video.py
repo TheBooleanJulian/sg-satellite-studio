@@ -204,3 +204,79 @@ def extract_frames(
     }
     (out_dir / "frames.json").write_text(json.dumps(record, indent=1))
     return record
+
+
+# -- encoding ----------------------------------------------------------------------------
+def open_encoder(
+    out: Path,
+    size: tuple[int, int],
+    fps: str,
+    *,
+    audio: Path | None = None,
+    audio_start_s: float = 0.0,
+    audio_duration_s: float | None = None,
+    codec: str = "libx264",
+    crf: int = 18,
+) -> subprocess.Popen:
+    """Start FFmpeg reading raw RGB24 frames on stdin; write the frames, then ``close_encoder``.
+
+    ``fps`` is a fraction string such as "30" or "30000/1001". Audio, when given, is cut from
+    ``audio`` at the same start time and duration as the rendered frames.
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    w, h = size
+    args = [_require("ffmpeg"), "-v", "error", "-y"]
+    args += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", fps, "-i", "-"]
+    if audio is not None:
+        args += ["-ss", f"{audio_start_s:.3f}"]
+        if audio_duration_s is not None:
+            args += ["-t", f"{audio_duration_s:.3f}"]
+        args += ["-i", str(audio), "-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "160k"]
+    args += ["-c:v", codec, "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p"]
+    args += ["-movflags", "+faststart", str(out)]
+    log.info("encoding: %s", " ".join(args[1:]))
+    return subprocess.Popen(args, stdin=subprocess.PIPE)
+
+
+def close_encoder(proc: subprocess.Popen) -> None:
+    proc.stdin.close()
+    if proc.wait() != 0:
+        raise RuntimeError(f"ffmpeg exited with code {proc.returncode}")
+
+
+def comparison_video(
+    mosaic: Path,
+    frames_dir: Path,
+    first_frame: int,
+    fps: str,
+    out: Path,
+    *,
+    half: tuple[int, int] = (960, 540),
+    codec: str = "libx264",
+) -> Path:
+    """Source frames (left, letterboxed) beside the mosaic (right), with the mosaic's audio."""
+    w, h = half
+    fit = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    args = [_require("ffmpeg"), "-v", "error", "-y", "-i", str(mosaic)]
+    args += ["-framerate", fps, "-start_number", str(first_frame)]
+    args += ["-i", str(frames_dir / "frame_%06d.png")]
+    args += [
+        "-filter_complex",
+        f"[1:v]{fit}[s];[0:v]scale={w}:{h}[m];[s][m]hstack=inputs=2,format=yuv420p[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:a?",
+        "-c:a",
+        "copy",
+        "-c:v",
+        codec,
+        "-crf",
+        "20",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        str(out),
+    ]
+    subprocess.run(args, check=True)
+    return out

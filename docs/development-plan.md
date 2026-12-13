@@ -28,17 +28,35 @@ Milestones follow spec section 20.
 - [x] Video ingestion: `fetch-video` (yt-dlp), `probe`, `extract-frames` (FFmpeg + timestamps).
       Bad Apple!! fetched locally: 480×360, 30 fps, 6,572 frames.
 
-## Milestone 3: matching optimisation — next
-- [ ] Short animation segment from a real video (ffmpeg extract → match → compose → encode)
-- [ ] Tune reuse and temporal weights against measured flicker. The temporal and reuse terms
-      already exist and are unit-tested.
-- [ ] Geographic diversity penalty
-- [ ] Speed: about 1.8 s/frame matching at 32×32 against 6,188 tiles, so the full Bad Apple
-      (~6,500 frames) needs about 3 h. Options: float32 costs, parallel cost matrix, reusing the
-      previous frame's assignment when the target is unchanged.
+## Milestone 3: matching optimisation — done 2026-12-08
+- [x] Global assignment, no duplicate tiles within a frame (since M2); now pruned exactly
+- [x] `--unique-by location`: no repeated *place* within a frame across rotations/zooms/dates
+- [x] Optional temporal matching: sticky cells (default) and the `temporal` weight (`--sticky off`)
+- [x] Flicker metrics per frame (tile changes, target-changed cells, unwarranted changes)
+- [x] Rendered segments from the real video with visual comparisons (PoC report section 6)
+- [x] Speed: about 0.4 s per 1080p frame with the 24,776-tile rotation library
+- [x] Soft geographic diversity penalty (`spread`, 2026-12-09): neighbours within 1.5 km and
+      same-place repeats cost extra; on by default (PoC report section 7)
+- [x] Weight tuning (2026-12-09, `match-v3`): urban look for light areas, water term, spread
+- [ ] Adaptive layout (big tiles in flat regions, small at edges): prototype stills only,
+      awaiting Julian's choice of layout
 
-## Milestones 4–7
-Full video processing, geographic intelligence (map endpoint), web app, hardening. Not started.
+## Milestone 4: full video processing — done locally 2026-12-08
+- [x] Probing, frame extraction, timestamps, letterbox handling (`--fit pad`)
+- [x] Full Bad Apple!! render, MP4 encode, source audio, comparison video, animation manifest
+- [ ] Resume an interrupted render (a full run is ~45 min, so restarting is acceptable for now)
+- Renders stay local (third-party animation); `output/index.html` is the preview page.
+
+## Added 2026-12-09: geomosaic and showcase
+- [x] Land-cover geomosaic engine (`geomosaic`, `geo-v1`): frame extraction, SCL land cover,
+      candidate windows, adaptive 8→16 layout, ground non-overlap, seam pass, sticky cells,
+      stricter cloud rule for big windows, source-aspect output
+- [x] 10 s clip rendered and live without audio at sg-satellite-studio.thebooleanjulian.dev
+- [ ] Full-length geomosaic render; decide whether to publish it
+- [ ] Puff detection for small urban windows
+
+## Milestones 5–7
+Geographic intelligence (map endpoint), web app, hardening. Not started.
 
 ## Open decisions (need Julian)
 1. **Hosted storage and queue.** The spec says Postgres/PostGIS + Redis/RQ + R2. The workspace

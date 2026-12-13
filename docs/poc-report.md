@@ -1,9 +1,9 @@
-# Proof-of-concept report: Milestones 1–2 (2026-12-07)
+# Proof-of-concept report: Milestones 1–4 (2026-12-07, updated 2026-12-09)
 
 **Question:** can real Singapore satellite imagery produce a convincing photomosaic?
-**Answer:** for a single high-contrast frame, yes. At 24×24 to 32×32 cells, silhouettes are clearly
-recognisable, and every cell traces to a real 480×270 m patch of Singapore. A real animated
-sequence has not been tested yet (Milestone 3).
+**Answer:** yes. At 24×24 to 32×32 cells, single-frame silhouettes are clearly recognisable
+(sections 2 and 5), and so is the full 3:39 Bad Apple!! render (section 6, mean layout r 0.963).
+Every cell traces to a real 480×270 m patch of Singapore.
 
 ## 1. Tile library (`sg-s2`)
 
@@ -149,10 +149,203 @@ What I saw by eye:
 Library builds: base ~1 min, 4 rotations ~5 min (24,776 tiles, 309 MB), 3 zooms ~8 min
 (32,171 tiles, 401 MB).
 
-## 6. Recommended next steps
+## 6. Milestone 3–4 (2026-12-08): animation
 
-1. Milestone 3: render a short segment of the real Bad Apple!! (frames are already extracted) and
-   judge recognisability and flicker on real motion. Use the rotation library.
-2. Speed up matching (1.8 s/frame base, ~10 s/frame with rotations) before the full 6,572-frame run.
-3. Decide on within-frame duplicate policy for white-heavy frames, after seeing real frames.
-4. Optional: ingest 2–4 more clear scenes to fill the 2% gap and diversify dates.
+### Matching modes on a real clip
+Bad Apple!! from 0:30, 4 s (120 frames), rotation library `sg-s2-r4` (24,776 tiles), 32×32 grid,
+1920×1080. Flicker is counted per frame: *tile changes* are cells whose tile changed; *unwarranted*
+changes are tile changes in cells whose target did not change since the previous frame (layout
+change ≤ 0.02).
+
+| Mode | layout r | lum err | tile changes | unwarranted | s/frame |
+|---|---|---|---|---|---|
+| Sticky 0.08, unique tiles (default) | 0.955 | 0.030 | 88.8 | 0.09 | 0.39 |
+| Sticky 0.08, unique places | 0.917 | 0.060 | 89.0 | 0.08 | 0.58 |
+| Sticky 0.04, unique places | 0.917 | 0.059 | 93.6 | 0.05 | 0.41 |
+| Re-solve every frame, temporal 0.02, unique places | 0.918 | 0.059 | 75.7 | 2.97 | 3.42 |
+
+On average 101 of 1,024 cells changed target per frame.
+
+What this shows:
+- **Sticky cells cost no quality.** Layout r matches re-solving every frame (0.917 vs 0.918) at
+  6–9× the speed, and stray changes in still areas drop from about 3 per frame to under 0.1.
+  Re-solving makes fewer changes in total only because its temporal bonus holds tiles in moving
+  cells too.
+- **Place uniqueness is expensive.** Banning a second rotation of the same place halves the pool
+  of bright tiles (about 600 bright places), so luminance error doubles. By eye, its white areas
+  are greyer with some water tiles. Unique tiles gives a brighter, cleaner silhouette, but the
+  same bright places, mainly Tuas container rows, recur in other orientations. Unique tiles is
+  the default; `--unique-by location` is there for a more varied look.
+
+### Full video
+`animate --name bad-apple --library sg-s2-r4` (all defaults): 6,572 frames, 3:39, 1920×1080 at
+30 fps with the source audio. The render took 45 minutes on the 16-thread desktop.
+
+| Measure | Result |
+|---|---|
+| Time per frame | 0.41 s: target 0.09, match 0.32, compose 0.007 (+ x264 in parallel) |
+| Distinct tiles used over the video | 10,030 of 24,776 |
+| Mean layout r (6,468 frames; 104 flat frames have none) | **0.963** (10th percentile 0.939) |
+| Mean luminance error | 0.021 (90th percentile 0.037) |
+| Cells re-matched per frame | 120 of 1,024 on average; 0 on still frames |
+| Unwarranted tile changes per frame | 0.55 on average |
+| Outputs | MP4 274 MB (CRF 18), comparison MP4 104 MB, manifest 79 MB |
+
+The lowest layout r values (frames 4595–4598, r ≈ 0) are near-black fade frames where shape
+correlation is meaningless. By eye: silhouettes, hair and thin props (a scythe, an arm) read
+clearly at full speed; black areas are a calm forest texture; the stray changes mostly come from
+sticky anchors catching up after slow drift. Renders are not committed or published (copyright).
+
+## 7. Urban look, spread penalty and an adaptive layout (2026-12-09)
+
+Feedback on the full render: it looked like "sand and trees", with little of Singapore's urban
+fabric, and 1,024 small tiles read as a generic mosaic rather than satellite images of places.
+
+### Why it was sand and trees
+An approximate land-cover split (`scripts/landcover.py`: water from the mask, green-dominant as
+vegetation, bright and smooth as bare, else built-up) of the full render: 63% of cell-frames were
+vegetation, 28% built-up, 7% water, 3% bare. The library itself is 45% built-up and 43%
+vegetation. Two causes:
+1. Target white mapped to the brightest 2% of the library, which is reclaimed sand, port and
+   industrial roofs.
+2. The contrast, texture, edge and histogram terms compare a tile with a flat target cell, so
+   they penalised exactly the busy tiles that make a city recognisable.
+
+Five real frames, 32×32, rotation library:
+
+| Variant | layout r | built-up | vegetation | water |
+|---|---|---|---|---|
+| match-v2 defaults | 0.961 | 29% | 62% | 6% |
+| texture terms off | 0.961 | 30% | 61% | 7% |
+| texture off, white → 80th percentile | 0.963 | 31% | 61% | 8% |
+| ... plus water-in-light-cell term (match-v3) | 0.961 | 34% | 62% | 4% |
+
+The class shares move little because black covers about 60% of these frames, but the light areas
+change completely: they go from sand and container yards to red-roofed estates, HDB blocks and
+industrial estates, and the water term removes teal water tiles from them. By eye, it now reads
+as Singapore, with the silhouette as clear as before.
+
+### Spread penalty
+Same five frames, match-v3 terms, spread radius 1.5 km. *Neighbours* is the mean number of other
+chosen tiles within 1.5 km of each chosen tile; *repeats* counts cells whose place appears more
+than once (any rotation); time is for a full re-solve of every cell.
+
+| spread | same-place × | layout r | lum err | repeats | neighbours | planning areas | s/frame |
+|---|---|---|---|---|---|---|---|
+| 0 | – | 0.961 | 0.007 | 947 | 41.4 | 40 | 6 |
+| 0.002 | 1 | 0.937 | 0.011 | 910 | 14.0 | 46 | 19 |
+| 0.005 | 1 | 0.912 | 0.015 | 916 | 12.8 | 48 | 18 |
+| 0.02 | 1 | 0.827 | 0.032 | 955 | 15.1 | 47 | 15 |
+| **0.002** | **10** | **0.924** | 0.013 | 795 | 15.2 | 47 | 16 |
+| 0.002 | 30 | 0.900 | 0.018 | 695 | 15.4 | 47 | 16 |
+
+The default is 0.002 with same-place × 10. Spreading is cheap in quality up to that point; past it
+the shape degrades without spreading further. Repeats cannot go much lower at this grid size:
+about 600 dark cells per frame against too few distinct dark places, so rotations of the same
+forest get reused. In animation it works better, because kept cells already occupy places: on
+the 10 s clip from 0:30 the defaults gave layout r 0.950, neighbours 11, repeats 538 and 49
+planning areas per frame, at 0.73 s per frame.
+
+### Prototype: adaptive layout
+To make tiles read as places, flat regions can use large tiles and only edges small ones. A
+library with zooms 0.25, 0.5 and 1 (1,920 m, 960 m and 480 m wide; 32,582 tiles with 4
+rotations) and a quadtree split (a 240×135 px block becomes one tile if its target luma std is ≤
+0.05, else four 120×68 blocks, else 60×34 cells) gave:
+
+| Frame | Tiles | Area in 1.9 km / 960 m / 480 m tiles | Repeats |
+|---|---|---|---|
+| 2250 | 430 | 50% / 15% / 35% | 183 |
+| 3240 | 205 | 75% / 13% / 12% | 88 |
+| 6500 | 259 | 69% / 14% / 18% | 129 |
+
+By eye, individual places are recognisable: reservoirs, offshore islands, runways, estates and
+industrial grids, and the figure still reads. Some 1.9 km tiles show small clouds that pass the
+95% valid-pixel rule; large tiles would need a stricter rule. Not yet built into the engine or
+the animation (prototype script only; renders are local).
+
+## 8. Geomosaic: land-cover matching (2026-12-09)
+
+Direction from review: the animation's edges should be real natural and urban edges, with black
+as trees and white as built-up land, in coarse blocks "between 4×4 and 16×16", with no tone
+blending or overlay, and without the letterbox bars a 16:9 canvas put around the 4:3 source.
+
+**Approach.** Matching moved from brightness to land cover (`geomosaic`, engine `geo-v1`). Each
+frame is reduced to a white-share map and an edge map on a canvas in the source aspect
+(1440×1080). Sentinel-2's SCL gives urban, vegetation, water and bare ground per 10 m pixel.
+Candidate windows are every clean position × 16 rotations × 4 zoom-outs (1, 0.85, 0.7, 0.5) of
+4 scenes, each described by smoothed urban and "neither" shares on a point grid. A cell's cost is
+linear in that descriptor, so a frame is a few matrix products against all candidates.
+
+**Grid size** (prototype, one scene, pixel agreement between the urban pixels of the render and
+the frame's white pixels, three frames):
+
+| Grid | 2×2 | 4×4 | 8×8 | 12×12 | 16×16 | 32×32 | 64×64 |
+|---|---|---|---|---|---|---|---|
+| Agreement | 0.67–0.76 | 0.79–0.85 | 0.89–0.92 | 0.90–0.94 | 0.91–0.92 | 0.94–0.96 | 0.88–0.92 |
+
+At 4×4 the figure is lost; from 32×32 up the windows are too small to read as places. The
+adaptive layout splits an 8×8 block into four 16×16 cells only where that clearly fits better.
+
+**Engine results** (4 scenes; 104,160 big and 707,938 small candidate windows after the cloud rules):
+
+| Frame | Windows (big) | Pixel agreement | White IoU | Match time |
+|---|---|---|---|---|
+| 2250 | 169 (29) | 0.925 | 0.817 | 6.6 s |
+| 6500 | 118 (46) | 0.892 | 0.865 | 7.2 s |
+| 3240 | 109 (49) | 0.933 | 0.735 | 5.1 s |
+
+The prototype needed about 60 s per frame; the engine keeps descriptors in float32 and computes
+each cell's costs once.
+
+**Clouds.** The SCL misses small fair-weather clouds, which showed in 1.8 km forest windows. A
+puff detector (soft, bluish-white blobs above the local mean, 3×3 opening, vegetated
+surroundings) finds them at about 1.2 s per scene. Windows 1.5 km or wider must be 50 m from a
+puff. Stricter rules cost too much: adding 500 m from SCL cloud and avoiding SCL "unclassified"
+left 20,486 big windows and dropped frame 3240 to 0.733 agreement. Small urban windows can still
+show a small cloud, because the detector only looks over vegetation.
+
+**10 s clip from 0:30** (300 frames, 1440×1080, sticky 0.03):
+
+| Metric | Value |
+|---|---|
+| Pixel agreement (mean / min) | 0.899 / 0.879 |
+| White IoU (mean) | 0.860 |
+| Windows per frame (big) | 127 (43) |
+| Re-matched cells / window changes per frame | 46 / 41 |
+| Distinct windows in the clip | 5,711 |
+| Match time per frame | 1.7 s (9.4 min for the clip, render included) |
+
+By eye, the figure reads clearly as Bad Apple!! and every block reads as a real place: estates,
+industrial grids, runways, reservoirs and the central forest. Seams between neighbouring forest
+blocks remain visible where dates differ; the seam pass moves about 13 cells per frame toward
+continuous land cover and shared dates.
+
+**Showcase.** The clip and side-by-side comparison are live without audio at
+https://sg-satellite-studio.thebooleanjulian.dev (static assets on a Cloudflare Worker; the
+Worker only answers byte-range requests for video).
+
+### Monitor and no carry-over (2026-12-10)
+Review asked that no two consecutive frames share a tile, for place-name labels, and for
+data and map monitors like other "every frame is a real place" videos. Same 10 s clip, with
+every window new each frame and none on the previous frame's ground:
+
+| Metric | Sticky cells | No carry-over |
+|---|---|---|
+| Pixel agreement | 0.899 | 0.867 |
+| White IoU | 0.860 | 0.818 |
+| Windows carried over per frame | ~80 | 0 |
+| Distinct windows in the clip | 5,711 | 9,312 |
+| Time per frame (monitor included) | 1.9 s | 11.8 s |
+
+The silhouette still reads clearly; fit drops a little because each frame's best windows are
+blocked in the next. The monitor video is 1920×1080 with audio. The web encode needs about
+6 MiB/s, so the videos are served from R2 with byte ranges.
+
+## 9. Recommended next steps
+
+1. Full-length render (about 21 h at the no-carry-over pace, 3.5 h with sticky cells); a
+   the R2 bucket can hold the full-length web version (several GB).
+2. Seams: colour-match is off the table (no tone change), so prefer same-date neighbours more
+   strongly or add more clear scenes so same-date windows exist for more shapes.
+3. Extend the puff detector to urban surroundings for small windows.
+4. Milestone 5: a map of where each frame's windows come from (the manifest already has it).

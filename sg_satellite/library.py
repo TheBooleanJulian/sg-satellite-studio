@@ -440,5 +440,41 @@ class Library:
             raise ValueError("features.npz and catalog.sqlite disagree; rebuild the library")
         return cls(p, info, ids, npz["features"], npz["rgb"], tiles, srcs)
 
+    def location_groups(self) -> np.ndarray:
+        """Ground-location id (0..G-1) per tile, for ``unique_by="location"`` matching.
+
+        A location is the base-grid footprint (zoom 1 tile size and stride) containing the tile's
+        centre, so every rotation, zoom and acquisition date of one place shares an id. A zoom-out
+        tile overlaps several base footprints but is grouped with the one under its centre.
+        """
+        tiling = self.info["tiling"]
+        sw = tiling.get("stride_w_m") or tiling["tile_w_m"]
+        sh = tiling.get("stride_h_m") or tiling["tile_h_m"]
+        keys = []
+        for t in self.tiles:
+            x0, y0, x1, y1 = t["bounds_svy21"]
+            keys.append((int(np.floor((x0 + x1) / 2 / sw)), int(np.floor((y0 + y1) / 2 / sh))))
+        _, inverse = np.unique(np.array(keys), axis=0, return_inverse=True)
+        return inverse.ravel().astype(np.int64)
+
+    def context(self):
+        """Per-tile arrays for the place-aware matching terms (water, spread)."""
+        from .matching import TileContext
+
+        if getattr(self, "_context", None) is None:
+            centres = np.array(
+                [((t["bounds_svy21"][0] + t["bounds_svy21"][2]) / 2,
+                  (t["bounds_svy21"][1] + t["bounds_svy21"][3]) / 2) for t in self.tiles]
+            )  # fmt: skip
+            names = sorted({(t["planning_areas"] or ["?"])[0] for t in self.tiles})
+            lookup = {n: i for i, n in enumerate(names)}
+            self._context = TileContext(
+                water=np.array([t["water_ratio"] for t in self.tiles]),
+                centres=centres,
+                groups=self.location_groups(),
+                areas=np.array([lookup[(t["planning_areas"] or ["?"])[0]] for t in self.tiles]),
+            )
+        return self._context
+
     def tile_image(self, i: int) -> Image.Image:
         return Image.open(self.path / self.tiles[i]["image_path"]).convert("RGB")

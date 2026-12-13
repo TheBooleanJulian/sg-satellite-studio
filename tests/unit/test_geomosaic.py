@@ -277,6 +277,21 @@ def test_big_tiles_never_hide_a_chunk_of_silhouette_at_their_edge(world):
     assert drawn[0.15][0] > 1 and drawn[0.15][1] > 0.95
 
 
+def test_block_rule_judges_this_frames_target_not_the_cached_one(world):
+    """Candidate lists are refreshed only when a target moves more than ``sticky`` on average;
+    a patch creeping into one block moves less than that. Big tiles must still fit this frame."""
+    scenes, sets = world
+    m = G.GeoMatcher(scenes, sets, _cfg(coarse=(1,), motion="hop", block_grid=4), SIZE)
+    for w in range(0, 48, 3):
+        img = Image.new("RGB", SIZE)
+        if w:
+            ImageDraw.Draw(img).rectangle((0, 0, w, 30), fill=(255, 255, 255))
+        for c in m.step(G.extract(img, SIZE)).cells:
+            if c.grid < 4:
+                key = (c.grid, m.boxes[c.grid].index(c.box))
+                assert m._block_ok(key, np.array([c.cand]), m._now(key))[0], (w, c.grid)
+
+
 def test_patch_rematches_only_failing_frames_and_joins_without_carry_over(world):
     scenes, sets = world
     corner = Image.new("RGB", SIZE)

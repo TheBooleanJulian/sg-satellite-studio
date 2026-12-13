@@ -537,6 +537,7 @@ class GeoMatcher:
         self.looks: dict = {}  # hop: (grid, cand) -> mean colour 0..1
         self.adjust: dict = {}  # this frame: key -> (candidates, score adjustment)
         self.avoid: dict = {}  # key -> a window this frame must not show (patching: next frame's)
+        self.targets: dict = {}  # this frame: grid -> (targets, edges) per cell
 
     # keys and geometry
     def kids(self, key) -> list:
@@ -611,7 +612,7 @@ class GeoMatcher:
         idx, val, t, e = self.costs[key]
         if key[0] == self.levels[-1]:
             return float(val[0]), [key]
-        ok = self._block_ok(key, idx, t)  # no window that fits locally: split
+        ok = self._block_ok(key, idx, self._now(key))  # no window that fits locally: split
         own = float(val[ok][0]) if ok.any() else np.inf
         parts = [self._layout(k, first) for k in self.kids(key)]
         below = float(np.mean([p[0] for p in parts]))
@@ -624,6 +625,11 @@ class GeoMatcher:
         now = own - below > edge and not (uniform and own <= cfg.uniform_max_cost)
         self.split[key] = now
         return (below, [k for p in parts for k in p[1]]) if now else (own, [key])
+
+    def _now(self, key) -> np.ndarray:
+        """This frame's target of a cell (its cached candidates may have been chosen for an
+        older one, up to ``sticky`` away on average but more in one block)."""
+        return self.targets[key[0]][0][key[1]]
 
     def _block_ok(self, key, idx: np.ndarray, t: np.ndarray) -> np.ndarray:
         """Which windows of a big cell get every ``block_grid``-sized block of it at most
@@ -674,6 +680,7 @@ class GeoMatcher:
         fresh = cfg.motion == "fresh"
         hop = cfg.motion == "hop"
         targets = {g: grid_targets(ft, g, self.sets[g].desc)[:2] for g in self.levels}
+        self.targets = targets  # this frame's; cached candidate lists may hold an older target
         for g in self.levels:  # refresh cached candidates where the target moved
             t, e = targets[g]
             rows = [
@@ -814,7 +821,7 @@ class GeoMatcher:
                 new = {}
                 for kid in self.kids(key):
                     for k in self._layout(kid, False)[1]:
-                        new[k] = self.costs[k]
+                        new[k] = (*self.costs[k][:2], self._now(k), self.targets[k[0]][1][k[1]])
                         hist = self.history.get(k) if hop else None
                         if hist:  # it was on screen last frame: same no-repeat rules
                             adj = np.zeros(len(new[k][0]))
@@ -1193,8 +1200,15 @@ def patch_geomosaic(scene_ids: list[str], frames_dir: Path, manifest: Path, out:
             cells, metrics = new[k] if k in new else (old[k], f["metrics"])
             frames.append({"frame": f["frame"], "cells": [[*c.box, table.ref(c)] for c in cells],
                            "metrics": metrics})  # fmt: skip
-        doc = {"source": manifest.name, "patched": sorted(nums[k] for k in new),
-               "done_through": through, "windows": table.rows, "frames": frames}  # fmt: skip
+        doc = {
+            "source": manifest.name,
+            "patched": sorted(nums[k] for k in new),
+            "done_through": through,
+            "config": config_record(cfg),
+            "output": old_m["output"],
+            "windows": table.rows,
+            "frames": frames,
+        }  # fmt: skip (patchable again)
         out.write_text(json.dumps(doc, separators=(",", ":")))
 
     done = {}

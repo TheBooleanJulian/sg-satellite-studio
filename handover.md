@@ -1,21 +1,20 @@
 # Handover
 
-State on 2026-12-13. The geomosaic engine is merged to `main` as 0.2.0. The live site,
-https://sg-satellite-studio.thebooleanjulian.dev, still plays the **v1** full-length render
-(fresh motion, 2026-12-10). Its videos are in R2 and are uploaded by hand, so merging changed
-nothing there. The **v3** render (hop motion, quadtree, big-tile split) is local and waiting
-for Julian's go-ahead to publish. Background: [docs/poc-report.md](docs/poc-report.md) and
-decisions 13–24 in [docs/architecture.md](docs/architecture.md).
+State on 2026-12-13. The geomosaic engine is merged to `main` as 0.2.0. The **v3** render
+(hop motion, quadtree, big-tile split) is live at
+https://sg-satellite-studio.thebooleanjulian.dev since 2026-12-13, with stills re-made by the
+current engine (`output/geo/stills3`). The videos are in R2 and are uploaded by hand, since
+merging deploys nothing. Background: [docs/poc-report.md](docs/poc-report.md) and decisions
+13–24 in [docs/architecture.md](docs/architecture.md).
 
 ## Julian's next steps
-- [ ] Watch `output/geo/full3/bad-apple.monitor.mp4` (v3, full length) and say whether to
-      publish it (command below; replaces the live v1 videos in R2)
+- [x] Publish v3 (2026-12-13: monitor 1,223 MiB, clean 1,014 MiB, CRF 21, in R2 parts)
 - [ ] Decide which local files to delete (table below)
 - [ ] Delete the stale window-set caches (see "Disk") whenever convenient
 
 ## Renders
 
-| | v1 (live) | v2 (hop) | v3 (big-tile split) |
+| | v1 (fresh) | v2 (hop) | v3 (big-tile split, live) |
 |---|---|---|---|
 | Folder | `output/geo/full` | `output/geo/full2` | `output/geo/full3` |
 | Motion | fresh | hop | hop |
@@ -32,10 +31,11 @@ v3 is slower because poorly matched big tiles now split, giving more small tiles
 those use up their candidate lists, so the full-row fallback runs more often. The fallback
 is vectorised (decision 24), and dense stretches still take about 10 s a frame.
 
-Publish v3 (from the repo root, with the `.venv` Python), then check range requests on
-`/media/monitor.mp4`:
+How v3 was published (from the repo root, with the `.venv` Python). Afterwards, check range
+requests on `/media/monitor.mp4`, including one across a 256 MiB part boundary:
 ```bash
-python scripts/publish_site.py output/geo/full3/bad-apple.mp4 --stills output/geo/stills
+python -m sg_satellite.cli geomosaic --name bad-apple --stills 2250,3240,6500 --output output/geo/stills3
+python scripts/publish_site.py output/geo/full3/bad-apple.mp4 --stills output/geo/stills3
 cd site && npx wrangler deploy
 ```
 
@@ -58,11 +58,13 @@ python -m sg_satellite.cli geomosaic --name bad-apple --no-comparison \
 
 | Path | Size | What it is | Keep? |
 |---|---|---|---|
-| `output/geo/full3/` | 3.1 GB | v3 masters (CRF 18) + manifest | Keep: the next publish |
-| `output/geo/full2/` | 3.2 GB | v2 masters + manifest + scan results | Delete once v3 is approved |
-| `output/geo/full/seg*.manifest.json` | 41 MB | v1 segment manifests (`--replay`) | Delete once v3 is live |
+| `output/geo/full3/bad-apple.*` | 3.1 GB | v3 masters (CRF 18, the live videos' source) + manifest | Keep |
+| `output/geo/full3/publish/` | 2.2 GB | v3 CRF 21 encodes now in R2; `publish_site.py` re-creates them | Delete |
+| `output/geo/stills/` | 3 MB | old stills (9 Dec engine), replaced by `stills3/` | Delete |
+| `output/geo/full2/` | 3.2 GB | v2 masters + manifest + scan results | Delete |
+| `output/geo/full/seg*.manifest.json` | 41 MB | v1 segment manifests (`--replay`) | Delete |
 | `output/geo/full/seg*.mp4` | 1.5 GB | v1 segment videos, a by-product | Delete |
-| `output/geo/full/bad-apple.*` | 3.3 GB | v1 masters (the live videos' source) | Delete once v3 is live |
+| `output/geo/full/bad-apple.*` | 3.3 GB | v1 masters (no longer live) | Delete |
 | `output/geo/full/publish/` | 2.3 GB | v1 CRF 21 encodes in R2 | Delete |
 | `output/geo/publish/` | 122 MB | old 10 s clip encodes | Delete |
 | `output/geo/hop/`, `v2/`, `v3/` | ~630 MB | 10 s previews of each engine step | Delete |

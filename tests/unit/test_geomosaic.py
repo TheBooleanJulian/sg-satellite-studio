@@ -252,6 +252,31 @@ def test_big_tiles_split_rather_than_show_a_poor_window(world):
             assert res.metrics["tiles"] == len(m.boxes[finest])
 
 
+def test_big_tiles_never_hide_a_chunk_of_silhouette_at_their_edge(world):
+    """A white patch filling one corner block: the whole-frame tile's mean cost is low, but it
+    would leave a chunk of the patch out. The block rule makes the frame split instead."""
+    scenes, sets = world
+    img = Image.new("RGB", SIZE)
+    ImageDraw.Draw(img).rectangle((0, 0, 40, 30), fill=(255, 255, 255))
+    ft = G.extract(img, SIZE)
+    drawn = {}
+    for block_max in (None, 0.15):
+        cfg = _cfg(coarse=(1,), motion="hop", block_grid=4, block_max=block_max)
+        m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+        for _ in range(4):
+            res = m.step(ft)
+            if block_max is not None:  # every big tile's window fits block by block
+                for c in res.cells:
+                    if c.grid < 4:
+                        key = (c.grid, m.boxes[c.grid].index(c.box))
+                        assert m._block_ok(key, np.array([c.cand]), m.costs[key][2])[0]
+        comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+        comp.render(res.cells)
+        drawn[block_max] = (min(c.grid for c in res.cells), comp.urban[:30, :40].mean())
+    assert drawn[None][0] == 1 and drawn[None][1] < 0.9  # the old rule hid part of the patch
+    assert drawn[0.15][0] > 1 and drawn[0.15][1] > 0.95
+
+
 def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
     cfg = _cfg(motion="hop", hop_memory=4)

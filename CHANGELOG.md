@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed (big tiles leaving gaps, 2026-12-13)
+- Big tiles no longer leave a chunk of the silhouette out at their edge. The split rule of
+  0.2.0 judged a big tile by its mean cost, and a white blob clipping a quarter tile's corner
+  is only a few percent of the quarter (v3: 1,254 of 1,669 quarter tiles had an
+  eighth-of-frame block over 20% wrong). A big tile's window must now get every grid-8-sized
+  block at most 15% wrong (`block_grid`, `block_max`); otherwise the cell picks another
+  window or splits. On the ten reported frames white IoU rose from 0.07–0.87 to 0.26–0.88
+  (0:44: 0.24 → 0.50); quarter tiles remain where the ground fits block by block.
+
 ## 0.2.0 — 2026-12-13
 
 ### Fixed (big tiles, 2026-12-12)

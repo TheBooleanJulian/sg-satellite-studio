@@ -94,6 +94,11 @@ class GeoConfig:
     # ``big_slack`` above its best window) splits for the frame: no badly matched big tiles
     big_max_cost: float | None = 0.10
     big_slack: float = 0.03
+    # a big cell's mean cost hides a chunk of silhouette clipping its edge: its window must also
+    # get every block the size of a ``block_grid`` cell at most ``block_max`` wrong (the bar
+    # small tiles meet 95% of the time), or the cell takes another window or splits
+    block_grid: int = 8
+    block_max: float | None = 0.15
     rot_step: float = 22.5
     scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
     budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
@@ -602,10 +607,11 @@ class GeoMatcher:
 
     def _layout(self, key, first: bool) -> tuple[float, list]:
         """(cost, active cells) of the best layout under ``key``."""
-        _, val, t, e = self.costs[key]
-        own = float(val[0])
+        idx, val, t, e = self.costs[key]
         if key[0] == self.levels[-1]:
-            return own, [key]
+            return float(val[0]), [key]
+        ok = self._block_ok(key, idx, t)  # no window that fits locally: split
+        own = float(val[ok][0]) if ok.any() else np.inf
         parts = [self._layout(k, first) for k in self.kids(key)]
         below = float(np.mean([p[0] for p in parts]))
         was = self.split.get(key, False)
@@ -617,6 +623,22 @@ class GeoMatcher:
         now = own - below > edge and not (uniform and own <= cfg.uniform_max_cost)
         self.split[key] = now
         return (below, [k for p in parts for k in p[1]]) if now else (own, [key])
+
+    def _block_ok(self, key, idx: np.ndarray, t: np.ndarray) -> np.ndarray:
+        """Which windows of a big cell get every ``block_grid``-sized block of it at most
+        ``block_max`` wrong (vegetation or bare ground under white, built-up under black)."""
+        cfg = self.cfg
+        ws = self.sets[key[0]]
+        dw, dh = ws.desc
+        n = min(cfg.block_grid // key[0], dw, dh)
+        if cfg.block_max is None or n < 2 or not len(idx):
+            return np.ones(len(idx), bool)
+        d = ws.D[:, idx]
+        err = ((1 - t) * (d[0] + d[1]) + t * (1 - d[0])).reshape(len(idx), dh, dw)
+        r = np.linspace(0, dh, n + 1).round().astype(int)
+        c = np.linspace(0, dw, n + 1).round().astype(int)
+        blocks = np.add.reduceat(np.add.reduceat(err, r[:-1], 1), c[:-1], 2)
+        return (blocks / np.outer(np.diff(r), np.diff(c))).max((1, 2)) <= cfg.block_max
 
     def look(self, grid: int, c: int) -> np.ndarray:
         """Mean colour of a window (6 x 4 sample points), cached."""
@@ -763,13 +785,27 @@ class GeoMatcher:
             batch = {k: v for k, v in todo.items() if k[0] == g}
             if not batch:
                 continue
+            for key, (idx, _, t, _) in batch.items():  # big cells: locally poor windows are out
+                ok = self._block_ok(key, idx, t)
+                if not ok.all():
+                    adj = self._delta(key, idx, prev).astype(np.float64)
+                    adj[~ok] = np.inf
+                    self.adjust[key] = adj
             self._assign(batch, prev)
-            if g == finest or cfg.big_max_cost is None:
+            if g == finest:
                 continue
             for key in batch:
                 cell = self.cells.get(key)
+                if cell is None:
+                    continue
                 best = float(self.costs[key][1][0])
-                if cell is None or cell.cost <= max(cfg.big_max_cost, best + cfg.big_slack):
+                cap = (
+                    np.inf
+                    if cfg.big_max_cost is None
+                    else max(cfg.big_max_cost, best + cfg.big_slack)
+                )
+                fits = self._block_ok(key, np.array([cell.cand]), batch[key][2])[0]
+                if cell.cost <= cap and fits:
                     continue
                 self._release(key)
                 del todo[key]

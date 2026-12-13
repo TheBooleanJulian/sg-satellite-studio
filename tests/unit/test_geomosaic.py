@@ -277,6 +277,35 @@ def test_big_tiles_never_hide_a_chunk_of_silhouette_at_their_edge(world):
     assert drawn[0.15][0] > 1 and drawn[0.15][1] > 0.95
 
 
+def test_patch_rematches_only_failing_frames_and_joins_without_carry_over(world):
+    scenes, sets = world
+    corner = Image.new("RGB", SIZE)
+    ImageDraw.Draw(corner).rectangle((0, 0, 40, 30), fill=(255, 255, 255))
+    black = Image.new("RGB", SIZE)
+    seq = [black] * 3 + [corner] * 3 + [black] * 3  # whole-frame tiles, then the patch
+    fts = [G.extract(img, SIZE) for img in seq]
+    before = G.GeoMatcher(scenes, sets, _cfg(coarse=(1,), motion="hop", block_max=None), SIZE)
+    old = [before.step(ft).cells for ft in fts]  # rendered before the block rule
+    cfg = _cfg(coarse=(1,), motion="hop", block_grid=4)
+    made = []
+
+    def make():
+        made.append(G.GeoMatcher(scenes, sets, cfg, SIZE))
+        return made[-1]
+
+    new, stats = G.patch_runs(make, lambda k: fts[k], old)
+    assert stats["failed"] == 3 and {3, 4, 5} <= set(new)
+    final = [new[k][0] if k in new else old[k] for k in range(9)]
+    assert all(k in new for k in range(9) if G._fails_blocks(made[0], old[k], fts[k]))
+    assert not any(G._fails_blocks(made[0], final[k], fts[k]) for k in range(9))
+    assert 0 not in new  # frames before the first failure stay as they were
+    for a, b in zip(final[:-1], final[1:], strict=True):  # no carry-over, at both joins too
+        assert not {(c.box, c.grid, c.cand) for c in a} & {(c.box, c.grid, c.cand) for c in b}
+    made.clear()
+    again, _ = G.patch_runs(make, lambda k: fts[k], old, done=new)  # resume: nothing to redo
+    assert len(made) == 1 and again.keys() == new.keys()
+
+
 def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
     cfg = _cfg(motion="hop", hop_memory=4)

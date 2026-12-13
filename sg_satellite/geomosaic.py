@@ -43,7 +43,7 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 import numpy as np
@@ -1051,6 +1051,168 @@ def _load_replay(paths: list[Path], frames_dir: Path, out: dict) -> tuple[int, i
     record = json.loads((frames_dir / "frames.json").read_text())
     index = next(i for i, f in enumerate(record["frames"]) if f["frame"] == nums[0])
     return index, len(nums)
+
+
+def _key(m: GeoMatcher, c: Cell) -> tuple[int, int]:
+    return c.grid, m.boxes[c.grid].index(c.box)
+
+
+def _fails_blocks(m: GeoMatcher, cells: list[Cell], ft: FrameTarget) -> bool:
+    """Does any big cell show a window the block rule (``block_max``) would rule out?"""
+    targets: dict = {}
+    for c in cells:
+        if c.grid >= m.cfg.block_grid:
+            continue
+        if c.grid not in targets:
+            targets[c.grid] = grid_targets(ft, c.grid, m.sets[c.grid].desc)[0]
+        key = _key(m, c)
+        if not m._block_ok(key, np.array([c.cand]), targets[c.grid][key[1]])[0]:
+            return True
+    return False
+
+
+def _seed(m: GeoMatcher, past: list[list[Cell]]) -> None:
+    """Put a fresh matcher in the state it would have after showing ``past`` (oldest first):
+    the last frame's cells and their ground, hop history and split flags."""
+    hist: dict = {}
+    for cells in past[-m.cfg.hop_memory :]:
+        shown = {_key(m, c): c.cand for c in cells}
+        hist = {k: (hist.get(k, []) + [v])[-m.cfg.hop_memory :] for k, v in shown.items()}
+    m.history = hist
+    for c in past[-1]:
+        key = _key(m, c)
+        m.cells[key] = cell = Cell(c.box, c.grid, c.cand)
+        m.occ.add(key, *m._disc(cell))
+        x, y = c.box[:2]
+        for g in m.levels[: m.levels.index(c.grid)]:  # every coarser cell above it was split
+            i = next(j for j, b in enumerate(m.boxes[g]) if b[0] <= x < b[2] and b[1] <= y < b[3])
+            m.split[(g, i)] = True
+    m.frame = len(past)
+
+
+def patch_runs(make_matcher, target, old: list[list[Cell]], *, join: int = 3,
+               max_extend: int = 60, done: dict | None = None, on_run=None):  # fmt: skip
+    """Re-match only the frames of ``old`` (cells per frame) that break the current block rule.
+
+    Failing frames, with gaps of at most ``join`` frames between them, form runs. Each run is
+    matched by a fresh matcher seeded with the frames before it (as finally shown), and runs on
+    past its end until its last frame shares no window, cell for cell, with the next kept frame
+    (no carry-over at the join). ``target(k)`` gives frame ``k``'s FrameTarget. ``done``: frames
+    already re-matched by an interrupted call (frame -> (cells, metrics)), kept as they are.
+    Returns (frame -> (cells, metrics) for the re-matched frames, stats).
+    """
+    n = len(old)
+    probe = make_matcher()
+    bad = [k for k in range(n) if _fails_blocks(probe, old[k], target(k))]
+    runs: list[list[int]] = []
+    for k in bad:
+        if runs and k - runs[-1][1] <= join + 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    new: dict = dict(done or {})
+
+    def final(k: int) -> list[Cell]:
+        return new[k][0] if k in new else old[k]
+
+    stats = {"failed": len(bad), "runs": len(runs), "extended": 0}
+    r = 0
+    while r < len(runs):
+        a, b = runs[r]
+        if all(k in new for k in range(a, b + 1)):  # finished before an interruption
+            r += 1
+            continue
+        m = make_matcher()
+        if a:
+            _seed(m, [final(k) for k in range(max(0, a - m.cfg.hop_memory), a)])
+        k = a
+        while True:
+            res = m.step(target(k))
+            new[k] = (res.cells, res.metrics)
+            if k < b:
+                k += 1
+                continue
+            if r + 1 < len(runs) and runs[r + 1][0] <= k + 1:  # reached the next run: merge
+                r += 1
+                b = runs[r][1]
+                k += 1
+                continue
+            shown = {(c.box, c.grid, c.cand) for c in res.cells}
+            if k + 1 >= n or not shown & {(c.box, c.grid, c.cand) for c in old[k + 1]}:
+                break
+            if k + 1 - runs[r][1] > max_extend:
+                raise RuntimeError(f"run ending at frame {runs[r][1]} would not join")
+            stats["extended"] += 1
+            b = k = k + 1
+        if on_run:
+            on_run(new, k)
+        r += 1
+    stats["rematched"] = len(new)
+    return new, stats
+
+
+def patch_geomosaic(scene_ids: list[str], frames_dir: Path, manifest: Path, out: Path,
+                    cfg: GeoConfig | None = None) -> dict:  # fmt: skip
+    """Write a replay manifest (for ``--replay``): ``manifest``'s frames, with those whose big
+    tiles break the block rule re-matched by ``patch_runs``. ``cfg`` defaults to the manifest's
+    own settings plus this version's defaults for settings it predates (the block rule).
+    Resumes from ``out`` if it holds an interrupted patch of the same manifest."""
+    old_m = json.loads(manifest.read_text())
+    if cfg is None:
+        names = {f.name for f in fields(GeoConfig)}
+        cfg = GeoConfig(**{k: tuple(v) if isinstance(v, list) else v
+                           for k, v in old_m["config"].items() if k in names})  # fmt: skip
+    rows = old_m["windows"]
+    old_frames = old_m["frames"]
+    old = [[Cell(tuple(c[:4]), rows[c[4]]["grid"], rows[c[4]]["cand"]) for c in f["cells"]]
+           for f in old_frames]  # fmt: skip
+    record = json.loads((frames_dir / "frames.json").read_text())
+    files = {f["frame"]: f["file"] for f in record["frames"]}
+    nums = [f["frame"] for f in old_frames]
+    size = tuple(old_m["output"]["size"])
+    scenes, sets = prepare(scene_ids, cfg, size, coverage_svy21())
+
+    def target(k: int) -> FrameTarget:
+        return extract(Image.open(frames_dir / files[nums[k]]), size)
+
+    def write(new: dict, through: int | None) -> None:
+        table = _WindowTable(scenes, sets, cfg)
+        frames = []
+        for k, f in enumerate(old_frames):
+            cells, metrics = new[k] if k in new else (old[k], f["metrics"])
+            frames.append({"frame": f["frame"], "cells": [[*c.box, table.ref(c)] for c in cells],
+                           "metrics": metrics})  # fmt: skip
+        doc = {"source": manifest.name, "patched": sorted(nums[k] for k in new),
+               "done_through": through, "windows": table.rows, "frames": frames}  # fmt: skip
+        out.write_text(json.dumps(doc, separators=(",", ":")))
+
+    done = {}
+    if out.exists():
+        prev = json.loads(out.read_text())
+        if prev.get("source") == manifest.name and prev.get("done_through") is not None:
+            prow = prev["windows"]
+            at = {n: k for k, n in enumerate(nums)}
+            patched = set(prev["patched"])
+            for f in prev["frames"]:
+                k = at[f["frame"]]
+                if f["frame"] in patched and k <= at[prev["done_through"]]:
+                    cells = [Cell(tuple(c[:4]), prow[c[4]]["grid"], prow[c[4]]["cand"])
+                             for c in f["cells"]]  # fmt: skip
+                    done[k] = (cells, f["metrics"])
+            log.info("resuming: %d frames already re-matched", len(done))
+    t0 = time.perf_counter()
+
+    def on_run(new: dict, k: int) -> None:
+        write(new, nums[k])
+        log.info("patched through frame %d: %d frames re-matched (%.0fs)", nums[k], len(new),
+                 time.perf_counter() - t0)  # fmt: skip
+
+    new, stats = patch_runs(lambda: GeoMatcher(scenes, sets, cfg, size), target, old,
+                            done=done, on_run=on_run)  # fmt: skip
+    write(new, None)
+    stats["patch_s"] = round(time.perf_counter() - t0, 1)
+    log.info("patch written: %s %s", out.name, stats)
+    return stats
 
 
 class _WindowTable:

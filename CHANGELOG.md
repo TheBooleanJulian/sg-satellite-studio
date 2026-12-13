@@ -11,6 +11,15 @@
   window or splits. On the ten reported frames white IoU rose from 0.07–0.87 to 0.26–0.88
   (0:44: 0.24 → 0.50); quarter tiles remain where the ground fits block by block.
 
+### Added
+- `geomosaic-patch`: re-match only the frames of a finished render whose big tiles break the
+  block rule, instead of a full re-render. Failing frames (with gaps of up to 3 frames) form
+  runs; each run starts from the frames before it (windows, ground, hop history) and runs on
+  until its last frame shares no window with the next kept frame. Writes a manifest that
+  `geomosaic --replay` renders; resumes if interrupted.
+- Time spent (hands-on and rendering) in the README, `handover.md` and the site's new "Making
+  of" section. The site's "How a frame is made" now describes the quadtree and hop motion.
+
 ## 0.2.0 — 2026-12-13
 
 ### Fixed (big tiles, 2026-12-12)

@@ -45,6 +45,16 @@ python -m sg_satellite.cli geomosaic --name bad-apple --no-comparison \
   --output output/geo/full3/bad-apple.mp4
 ```
 
+## Time spent
+| | Hours | Notes |
+|---|---|---|
+| Hands-on working sessions | ~14 | 7–13 December 2026: spec to engine, three full renders, reviews, site |
+| Rendering, full videos | ~37 | v1 ~12 h, v2 6.3 h, v3 18.6 h (one desktop PC) |
+
+Hands-on time counts the stretches of the working sessions without a 30-minute gap. Previews,
+stills and window-set builds come on top of the rendering figure. Update this table, the README
+and the "Making of" section of `site/public/index.html` together.
+
 ## Julian's review history
 - 2026-12-11, v1: (1) flicker in still black/white stretches; (2) bright blue water drawn as
   black; (3) too many tiles in uniform frames. Fixed in v2 by hop motion, lc-5 dark water

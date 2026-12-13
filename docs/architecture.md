@@ -197,6 +197,14 @@ provider-agnostic.
     assigned before smaller ones, and one left with a window over `big_max_cost` (0.10, or
     0.03 above its best) splits for the frame. A uniform frame still gets big tiles when good
     ground is available, never a badly matched one.
+25. **Big tiles are judged block by block, not only on average.** A big cell's mean cost
+    hides a chunk of silhouette clipping its edge: in v3, quarter tiles that cost 0.05–0.11
+    on average left an eighth-of-frame block 20–86% wrong (half a blob, a head's edge, the
+    horns at 1:19). A window for a cell above `block_grid` (8) must get every block the size
+    of a grid-8 cell at most `block_max` (0.15) wrong, the bar small tiles meet 95% of the
+    time. The layout counts only such windows when it decides whether a cell stays whole;
+    assignment rules out the others; a cell left without one splits for the frame. Measured on
+    the window descriptors (cheap), which track the pixel error closely.
 
 ## Dependencies
 

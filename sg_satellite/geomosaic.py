@@ -536,6 +536,7 @@ class GeoMatcher:
         self.spot_ids: dict = {}  # grid -> place id per window
         self.looks: dict = {}  # hop: (grid, cand) -> mean colour 0..1
         self.adjust: dict = {}  # this frame: key -> (candidates, score adjustment)
+        self.avoid: dict = {}  # key -> a window this frame must not show (patching: next frame's)
 
     # keys and geometry
     def kids(self, key) -> list:
@@ -824,6 +825,11 @@ class GeoMatcher:
 
     def _assign(self, todo: dict, prev: dict) -> None:
         """Greedy over (cell, candidate) pairs by adjusted cost (see ``_delta``)."""
+        for key, (idx, *_) in todo.items():
+            if key in self.avoid:
+                adj = self._delta(key, idx, prev).astype(np.float64)
+                adj[idx == self.avoid[key]] = np.inf
+                self.adjust[key] = adj
         pairs = []
         for key, (idx, val, _, _) in todo.items():
             v = val.astype(np.float64) + self._delta(key, idx, prev)
@@ -845,12 +851,14 @@ class GeoMatcher:
                 rows.update(zip(part, self.sets[g].cost(t, e, self.cfg.edge_weight), strict=True))
         for key in missing:
             row = rows[key]
-            banned = self.history[key][-1] if key in self.adjust and self.history.get(key) else -1
+            banned = [self.avoid[key]] if key in self.avoid else []
+            if key in self.adjust and self.history.get(key):
+                banned.append(self.history[key][-1])
             c = self._best_free(key, row, banned)
             if c is not None:
                 self._new_cell(key, c, float(row[c]), todo[key])
 
-    def _best_free(self, key, row: np.ndarray, banned: int) -> int | None:
+    def _best_free(self, key, row: np.ndarray, banned: list[int]) -> int | None:
         """Lowest-cost window (stable order) that is free on the ground and not ``banned``."""
         ws = self.sets[key[0]]
         radius = 0.3 * ws.cell_px[0] * self.cfg.gsd / ws.meta[:, 2]
@@ -866,7 +874,7 @@ class GeoMatcher:
             for s in range(0, len(order), 2_000):  # small chunks: a free one is usually early
                 c = order[s : s + 2_000]
                 ok = self.occ.free_many(ws.meta[c, 0], ws.meta[c, 1], radius[c], exclude=key)
-                ok &= c != banned
+                ok &= ~np.isin(c, banned)
                 if ok.any():
                     return int(c[np.argmax(ok)])
         return None
@@ -1127,6 +1135,9 @@ def patch_runs(make_matcher, target, old: list[list[Cell]], *, join: int = 3,
             _seed(m, [final(k) for k in range(max(0, a - m.cfg.hop_memory), a)])
         k = a
         while True:
+            joins = k >= b and k + 1 < n and not (r + 1 < len(runs) and runs[r + 1][0] <= k + 1)
+            # the frame before a kept one: rule out, cell by cell, the windows that one shows
+            m.avoid = {_key(m, c): c.cand for c in old[k + 1]} if joins else {}
             res = m.step(target(k))
             new[k] = (res.cells, res.metrics)
             if k < b:

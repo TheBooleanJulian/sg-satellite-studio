@@ -26,3 +26,24 @@ def test_gallery_lists_renders_with_summaries(tmp_path):
     assert 'src="anim/a&amp;b.mp4"' in page and "3 frames" in page
     assert 'src="x.png"' in page and 'href="x.contact-sheet.png"' in page
     assert 'src="x.contact-sheet.png"' not in page  # linked, not embedded
+
+
+def test_gallery_summarises_geomosaic_renders(tmp_path):
+    (tmp_path / "geo").mkdir()
+    (tmp_path / "geo" / "clip.mp4").write_bytes(b"")
+    (tmp_path / "geo" / "clip.manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "sgs-geomosaic-manifest/1",
+                "summary": {
+                    "frames": 3,
+                    "mean_pixel_agreement": 0.91,
+                    "mean_tiles": 120,
+                    "distinct_windows": 400,
+                },
+                "frames": [],
+            }
+        )
+    )
+    page = write_gallery(tmp_path).read_text(encoding="utf-8")
+    assert "pixel agreement 0.91" in page and "400 distinct" in page

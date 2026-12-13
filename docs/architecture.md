@@ -15,6 +15,9 @@ mosaic:   target -> fit (pad/crop/stretch) -> grid cells -> luma patches -> lumi
 animate:  frames.json -> per frame: target -> sticky-cell check -> re-match changed cells only
           -> incremental composition -> raw RGB piped to FFmpeg (x264 + source audio)
           -> animation manifest + side-by-side comparison video -> output/index.html
+geomosaic: frame -> white share / mask / edges (source aspect) -> adaptive 8x8 / 16x16 layout
+          -> land-cover cost vs cached candidate windows -> greedy, non-overlapping on the ground
+          -> seam pass -> sticky cells -> untouched imagery resampled per window -> MP4 + manifest
 ```
 
 | Module | Responsibility |
@@ -32,6 +35,8 @@ animate:  frames.json -> per frame: target -> sticky-cell check -> re-match chan
 | `manifest.py` | Manifest JSON/CSV |
 | `video.py` | yt-dlp fetch (optional tool), ffprobe, FFmpeg frame extraction with timestamps, MP4 encoding, comparison video |
 | `animation.py` | `SequenceMatcher` (sticky cells, uniqueness across kept and re-matched cells, flicker metrics), incremental compositor, `render_animation` |
+| `monitor.py` | Data and map monitor: place names, tile labels, panel (match, map, featured window, credits) |
+| `geomosaic.py` | Land-cover geomosaic (`geo-v1`): frame extraction, SCL land cover, cloud puffs, candidate window sets, adaptive layout, assignment, seams, sticky cells, render, manifest |
 | `gallery.py` | Local preview page listing renders |
 | `coverage.py`, `benchmark.py`, `targets.py`, `pipeline.py`, `cli.py` | Inspection, measurement, synthetic targets, orchestration, CLI |
 
@@ -108,6 +113,90 @@ provider-agnostic.
     manifest stores a tile table once (provenance per tile) and, per frame, one tile-table index
     per cell plus metrics, which keeps a full-length manifest around tens of MB.
 
+
+13. **Geomosaic: match land cover, not brightness.** Luminance photomosaics could not keep the
+    silhouette readable at coarse grids, and small grids read as a generic mosaic. The geomosaic
+    engine (`geo-v1`) instead fills black with vegetation and white with built-up land, choosing
+    windows of untouched imagery whose land-cover boundary traces the silhouette's edge. Cost per
+    descriptor point is `(1-t)(u+o) + t(1-u)` (t target white share, u urban, o = 0.5 water +
+    bare), weighted up to 3x near edges; it is linear in the descriptors, so a frame is a few
+    matrix products against all candidates. Land cover is the Sentinel-2 SCL at 20 m: coarse, but
+    a real classification. Imagery is never recoloured.
+14. **Geomosaic layout and stability.** An 8x8 grid (1.8 km windows at native 10 m/px, zooming out
+    to 3.6 km) splits a block into four 16x16 cells only where their mean cost beats the block's
+    by 0.04; between frames a split or merge must beat that by a further 0.01. Windows may not
+    overlap on the ground (exclusion discs of 0.3x the window width). A seam pass re-picks
+    re-matched cells among their 60 best windows to continue neighbours' land cover across shared
+    borders and to prefer neighbours' acquisition dates. Sticky cells keep a window until the
+    mean change of their target white share exceeds 0.03; a re-matched cell's previous window
+    gets a 0.02 discount, so it only moves for a clearly better fit.
+15. **Stricter cloud rule for big windows.** The SCL misses small fair-weather clouds, which show
+    in 2 km windows. Every window must be 300 m from SCL cloud, shadow and nodata; windows 1.5 km
+    or wider must also be 50 m from detected puffs (soft, bluish-white blobs standing above the
+    local mean brightness in vegetated surroundings). Stricter variants (500 m, avoiding SCL
+    "unclassified") kept under a quarter of the big windows and broke dark frames.
+16. **Showcase hosting.** `site/` is a static page served by a Cloudflare Worker with static
+    assets at `sg-satellite-studio.thebooleanjulian.dev`. Renders stay out of git, so it is
+    deployed from a local clone with `wrangler deploy` (not Workers Builds). A video with new
+    windows every frame needs about 5–6 MiB/s for clean satellite texture, over the 25 MiB
+    per-asset limit for 10 s. So the videos live in the R2 bucket `sg-satellite-studio-media`
+    (binding `MEDIA`, approved by Julian 2026-12-10) as full-quality faststart MP4s, and the
+    page plays them with a plain `<video>`. The Worker runs only for `/media/*`: `.mp4` comes
+    from R2, which answers byte ranges natively (206); other media files are static assets,
+    whose `Range` requests go through the Cache API because static assets reply with a full
+    200. (Before R2, each video was a fragmented MP4 in 20 MiB parts fed to MediaSource.)
+17. **No carry-over.** By default a geomosaic video shows new places every frame. Before
+    matching, the previous frame's windows become ghost discs in the ground-occupancy index, so
+    no cell can take a window that overlaps ground shown in the previous frame; then every cell
+    is re-matched. This costs about 9 s per frame (every row of the cost matrix, every frame)
+    instead of 1.7 s with sticky cells, and the silhouette quality stays about the same.
+18. **Monitor.** `monitor.py` draws the labelled mosaic plus a 480 px panel at 1080 px (scaled
+    for other heights) with Pillow and the vendored brand fonts. Place names are URA planning
+    areas: the area containing the window centre, or "Off <nearest area>" at sea. The featured
+    window scores size + how mixed the silhouette is inside it + how mixed its built-up land
+    is − its water share, minus a penalty for a planning area featured in the last 15 frames.
+    (Picking simply the largest, lowest-cost window chose a uniform forest block in the water
+    catchments almost every frame.) It is marked only on the panel map. The land-cover
+    thumbnail shows the class colours of the windows (vegetation, built-up, water, bare
+    ground). Labels and panel sit on top of the imagery; window pixels are never changed.
+19. **Full length in segments.** Matching costs about 9–12 s a frame, so the 6,572-frame
+    video takes about 21 h in one process. One process uses about 3 cores and 3.8 GB, so
+    segments run in parallel (as many as memory allows) with `--no-monitor --no-audio`,
+    then `--replay seg0.manifest.json,…` joins them: it reads every frame's windows from the
+    manifests (window rows carry `cand`, the index in the window set) instead of matching,
+    and renders one clean video, one monitor video, one manifest and continuous audio. The
+    monitor's places-so-far count and heat map, carry-over and the window table run across
+    the joins. The one cost: the first frame of a segment does not know the previous
+    segment's last frame, so no-carry-over is not enforced at the joins (3 frames).
+20. **Videos over 300 MB in R2.** `wrangler r2 object put` uploads at most 300 MB, and the S3
+    API would need R2 access keys. So a bigger video is uploaded as 256 MiB byte parts plus a
+    `<key>.parts.json` index, and the Worker answers each range by streaming the parts it
+    covers into a `FixedLengthStream`. The page still sees one MP4 with byte ranges.
+21. **Hop instead of fresh.** Fresh mode (decision 17) met "no two identical frames" by
+    replacing every window every frame with one off the previous frame's ground; at 30 fps
+    that flickers in still scenes, because each cell jumps to an unrelated colour. Hop still
+    re-matches every cell every frame (from cached top-k candidates, so it stays ~2 s a
+    frame), but scores candidates with: a ban on windows the cell showed in its last
+    `hop_memory` (8) frames (banning only the last one lets a cell strobe between two), a
+    `hop_bonus` for windows a same-size neighbouring cell showed last frame (added to the
+    candidates with their own cost), and `look_weight` × the change in mean colour from the
+    window being replaced. The result is a reshuffle of similar views. A panning variant
+    (windows held and slid 1 px a frame) was rejected.
+22. **Quadtree layout.** Grids 1, 2, 4, 8 and 16 cells per side. Each frame, cached top-k
+    costs are refreshed where the target moved, then each cell splits into four only when
+    their mean cost beats its own by `margin` (± `hysteresis` over time). A clean, cloud-free
+    window the size of a 1440 × 1080 frame at 10 m/px (14 km) does not exist, so grid 1 uses
+    3× and 2× magnification and grid 2 uses 2×, 1.5× and 1×; magnified windows are softer,
+    which suits uniform forest or town.
+23. **Dark water.** Water is split by appearance: smoothed brightness under 0.28 and blue −
+    green under −0.04 (vegetation measures about 0.20 and −0.10; most Singapore water 0.25–0.46
+    and −0.02). Dark water costs 0.2 for black, bright water 1 (like built-up land).
+24. **Big tiles pick first and split when short.** The layout judges a cell by its best
+    window, but hop, the ground rule and the other cells decide which window it gets. Big
+    cells have few good windows (a quarter tile needs kilometres of clean forest), so they are
+    assigned before smaller ones, and one left with a window over `big_max_cost` (0.10, or
+    0.03 above its best) splits for the frame. A uniform frame still gets big tiles when good
+    ground is available, never a badly matched one.
 
 ## Dependencies
 

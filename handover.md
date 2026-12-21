@@ -10,7 +10,7 @@ merging deploys nothing. Background: [docs/poc-report.md](docs/poc-report.md) an
 ## Julian's next steps
 - [x] Publish v3 (2026-12-13: monitor 1,223 MiB, clean 1,014 MiB, CRF 21, in R2 parts)
 - [x] Publish v4 (2026-12-21)
-- [ ] Decide which local files to delete (table below)
+- [x] Decide which local files to delete (2026-12-21: about 22 GB deleted; table below)
 - [ ] Delete the stale window-set caches (see "Disk") whenever convenient
 
 ## Renders
@@ -77,26 +77,14 @@ and the "Making of" section of `site/public/index.html` together.
 
 ## Local files (all git-ignored)
 
+The files marked Delete were deleted on 2026-12-21 (about 22 GB). What is left:
+
 | Path | Size | What it is | Keep? |
 |---|---|---|---|
 | `output/geo/full4/bad-apple.*` | 3.3 GB | v4 masters (CRF 18, the live videos' source) + replay manifests | Keep |
-| `output/geo/full4/publish/` | ~2.3 GB | v4 CRF 21 encodes now in R2; `publish_site.py` re-creates them | Delete |
 | `output/geo/stills5/` | 3 MB | live stills (v4 engine) | Keep |
-| `output/geo/v4clip/`, `stills4/` | ~150 MB | v4 check clip (0:43–0:46) and the ten reported frames | Delete |
 | `output/geo/full3/bad-apple.manifest.json` | — | v3 manifest, the source `geomosaic-patch` read | Optional |
-| `output/geo/full3/bad-apple*.mp4` | 3.1 GB | v3 masters (no longer live) | Delete |
-| `output/geo/full3/publish/` | 2.2 GB | v3 CRF 21 encodes now in R2; `publish_site.py` re-creates them | Delete |
-| `output/geo/stills/`, `stills3/` | 6 MB | old stills (9 Dec engine, v3), replaced by `stills5/` | Delete |
-| `output/geo/full2/` | 3.2 GB | v2 masters + manifest + scan results | Delete |
-| `output/geo/full/seg*.manifest.json` | 41 MB | v1 segment manifests (`--replay`) | Delete |
-| `output/geo/full/seg*.mp4` | 1.5 GB | v1 segment videos, a by-product | Delete |
-| `output/geo/full/bad-apple.*` | 3.3 GB | v1 masters (no longer live) | Delete |
-| `output/geo/full/publish/` | 2.3 GB | v1 CRF 21 encodes in R2 | Delete |
-| `output/geo/publish/` | 122 MB | old 10 s clip encodes | Delete |
-| `output/geo/hop/`, `v2/`, `v3/` | ~630 MB | 10 s previews of each engine step | Delete |
 | `output/geo/clip.*` | ~200 MB | old 10 s clip from 0:30 | Optional |
-| `output/geo/probe.*`, `test1s.*`, `wdev*.log`, `*check*`, `cloudtest.png`, `cmp*.jpg` | ~45 MB | one-off checks | Delete |
-| `output/exp/` | ~3 GB | pre-geo-v1 experiment caches | Delete |
 
 ## Disk
 `data/processed/geomosaic/` (2.8 GB) holds window-set caches keyed by land-cover version and

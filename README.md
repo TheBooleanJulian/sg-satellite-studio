@@ -181,6 +181,10 @@ data/ output/            local only, git-ignored
 - [x] Geomosaic engine (land cover, adaptive layout), monitor video, and a live showcase of a 10 s clip
 - [ ] M5 map of each frame's tile locations · [ ] M6 web app · [ ] M7 hardening
 
+**Time spent (to 21 December 2026):** about 16 hours of hands-on working sessions
+(7–21 December) and about 45 hours of rendering on one desktop PC (v1 about 12 h, v2 6.3 h,
+v3 18.6 h, v4 8.3 h, the last re-matching only failing frames), on top of previews and stills.
+
 Details: [docs/development-plan.md](docs/development-plan.md) and
 [docs/poc-report.md](docs/poc-report.md). Further docs: [architecture](docs/architecture.md),
 [imagery sources](docs/imagery-sources.md), [licensing](docs/licensing.md), [spec](docs/spec.md).

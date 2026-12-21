@@ -378,6 +378,23 @@ def cmd_geomosaic(args) -> int:
     return 0
 
 
+def cmd_geomosaic_patch(args) -> int:
+    from .geomosaic import patch_geomosaic
+    from .video import animations_dir
+
+    frames_dir = (
+        Path(args.frames_dir) if args.frames_dir else animations_dir() / args.name / "frames"
+    )
+    scenes = (
+        args.scenes.split(",")
+        if args.scenes
+        else sorted(p.name for p in config.scenes_dir().iterdir() if (p / "image.tif").exists())
+    )
+    stats = patch_geomosaic(scenes, frames_dir, Path(args.manifest), Path(args.output))
+    _print(stats)
+    return 0
+
+
 def cmd_gallery(args) -> int:
     from .gallery import write_gallery
 
@@ -573,6 +590,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-comparison", action="store_true", help="skip the side-by-side video")
     s.add_argument("--crf", type=int, default=18, help="x264 quality (lower = better, larger)")
     s.set_defaults(func=cmd_geomosaic)
+
+    s = sub.add_parser(
+        "geomosaic-patch",
+        help="re-match only the frames of a geomosaic manifest whose big tiles leave gaps; "
+        "writes a manifest to render with geomosaic --replay",
+    )
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--name", help="animation fetched with fetch-video, e.g. bad-apple")
+    g.add_argument("--frames-dir", help="directory written by extract-frames")
+    s.add_argument("--manifest", required=True, help="manifest of the render to patch")
+    s.add_argument("--output", required=True, help="replay manifest to write (resumes if present)")
+    s.add_argument("--scenes", help="comma-separated prepared scene ids (default: all)")
+    s.set_defaults(func=cmd_geomosaic_patch)
 
     s = sub.add_parser("gallery", help="write <dir>/index.html listing every render (previews)")
     s.add_argument("--dir", default="output")

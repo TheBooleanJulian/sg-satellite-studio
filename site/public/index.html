@@ -155,8 +155,8 @@
     <li><b>Read the frame.</b> The source frame becomes a white-share map and an edge map, on a 4:3 canvas like the original, so there are no bars.</li>
     <li><b>Map the land.</b> Sentinel-2's scene classification sorts every 10 m pixel into vegetation, built-up, water or bare sand.</li>
     <li><b>Search the island.</b> About 800,000 candidate windows (every position, 16 rotations, four zoom levels, four dates) are scored on how well their land cover traces the silhouette, edges counted triple.</li>
-    <li><b>Lay out blocks.</b> An 8 × 8 grid of big blocks; a block splits into four smaller ones only where that clearly draws the edge better.</li>
-    <li><b>Never carry over.</b> Every frame takes new windows, none on ground shown in the previous frame, and no two windows in a frame overlap. Neighbours prefer the same date and continuing land cover.</li>
+    <li><b>Lay out blocks.</b> A quadtree from one window for the whole frame down to a 16 × 16 grid: a block splits only where smaller windows clearly draw the edge better. A big window must also fit block by block: if any eighth of the frame it covers is more than 15% wrong, it splits, so no chunk of the silhouette goes missing at its edge.</li>
+    <li><b>Hop, never carry over.</b> Every window changes every frame, never back to one it showed in its last 8 frames. It prefers a window its neighbour just showed, or a look-alike, so still scenes ripple instead of flashing. No two windows in a frame overlap on the ground.</li>
   </ol>
 
   <h2>Stills</h2>
@@ -168,6 +168,13 @@
     <li><span class="sw" style="background:rgb(220,190,120)"></span>bare ground</li>
   </ul>
   <div class="stills" id="stills"></div>
+
+  <h2>Making of</h2>
+  <dl class="credits">
+    <dt>Hands-on work</dt><dd>About 16 hours of working sessions, 7–21 December 2026: from the build spec to the matching engine, four renders, their reviews and this site.</dd>
+    <dt>Rendering</dt><dd>About 45 hours of computer time on one desktop PC (v1 about 12 h, v2 6.3 h, v3 18.6 h, v4 8.3 h), on top of previews and stills. v4 re-matched only the 2,631 frames that broke the block rule (7.1 h) and re-rendered the video from them (1.1 h). Matching takes about 10 seconds a frame; the video has 6,572.</dd>
+    <dt>This version</dt><dd>v4 render, engine 0.3.0: hop motion, quadtree layout, big windows split when poorly matched or when any block of them is.</dd>
+  </dl>
 
   <h2>Credits</h2>
   <dl class="credits">

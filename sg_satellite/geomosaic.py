@@ -43,7 +43,7 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +94,11 @@ class GeoConfig:
     # ``big_slack`` above its best window) splits for the frame: no badly matched big tiles
     big_max_cost: float | None = 0.10
     big_slack: float = 0.03
+    # a big cell's mean cost hides a chunk of silhouette clipping its edge: its window must also
+    # get every block the size of a ``block_grid`` cell at most ``block_max`` wrong (the bar
+    # small tiles meet 95% of the time), or the cell takes another window or splits
+    block_grid: int = 8
+    block_max: float | None = 0.15
     rot_step: float = 22.5
     scales: tuple[float, ...] = (1.0, 0.85, 0.7, 0.5)  # 1 = native 10 m/px; <1 zooms out
     budget: int = 1_200_000  # approximate candidate positions x rotations x scales per scene
@@ -531,6 +536,8 @@ class GeoMatcher:
         self.spot_ids: dict = {}  # grid -> place id per window
         self.looks: dict = {}  # hop: (grid, cand) -> mean colour 0..1
         self.adjust: dict = {}  # this frame: key -> (candidates, score adjustment)
+        self.avoid: dict = {}  # key -> a window this frame must not show (patching: next frame's)
+        self.targets: dict = {}  # this frame: grid -> (targets, edges) per cell
 
     # keys and geometry
     def kids(self, key) -> list:
@@ -602,10 +609,11 @@ class GeoMatcher:
 
     def _layout(self, key, first: bool) -> tuple[float, list]:
         """(cost, active cells) of the best layout under ``key``."""
-        _, val, t, e = self.costs[key]
-        own = float(val[0])
+        idx, val, t, e = self.costs[key]
         if key[0] == self.levels[-1]:
-            return own, [key]
+            return float(val[0]), [key]
+        ok = self._block_ok(key, idx, self._now(key))  # no window that fits locally: split
+        own = float(val[ok][0]) if ok.any() else np.inf
         parts = [self._layout(k, first) for k in self.kids(key)]
         below = float(np.mean([p[0] for p in parts]))
         was = self.split.get(key, False)
@@ -617,6 +625,27 @@ class GeoMatcher:
         now = own - below > edge and not (uniform and own <= cfg.uniform_max_cost)
         self.split[key] = now
         return (below, [k for p in parts for k in p[1]]) if now else (own, [key])
+
+    def _now(self, key) -> np.ndarray:
+        """This frame's target of a cell (its cached candidates may have been chosen for an
+        older one, up to ``sticky`` away on average but more in one block)."""
+        return self.targets[key[0]][0][key[1]]
+
+    def _block_ok(self, key, idx: np.ndarray, t: np.ndarray) -> np.ndarray:
+        """Which windows of a big cell get every ``block_grid``-sized block of it at most
+        ``block_max`` wrong (vegetation or bare ground under white, built-up under black)."""
+        cfg = self.cfg
+        ws = self.sets[key[0]]
+        dw, dh = ws.desc
+        n = min(cfg.block_grid // key[0], dw, dh)
+        if cfg.block_max is None or n < 2 or not len(idx):
+            return np.ones(len(idx), bool)
+        d = ws.D[:, idx]
+        err = ((1 - t) * (d[0] + d[1]) + t * (1 - d[0])).reshape(len(idx), dh, dw)
+        r = np.linspace(0, dh, n + 1).round().astype(int)
+        c = np.linspace(0, dw, n + 1).round().astype(int)
+        blocks = np.add.reduceat(np.add.reduceat(err, r[:-1], 1), c[:-1], 2)
+        return (blocks / np.outer(np.diff(r), np.diff(c))).max((1, 2)) <= cfg.block_max
 
     def look(self, grid: int, c: int) -> np.ndarray:
         """Mean colour of a window (6 x 4 sample points), cached."""
@@ -651,6 +680,7 @@ class GeoMatcher:
         fresh = cfg.motion == "fresh"
         hop = cfg.motion == "hop"
         targets = {g: grid_targets(ft, g, self.sets[g].desc)[:2] for g in self.levels}
+        self.targets = targets  # this frame's; cached candidate lists may hold an older target
         for g in self.levels:  # refresh cached candidates where the target moved
             t, e = targets[g]
             rows = [
@@ -763,13 +793,27 @@ class GeoMatcher:
             batch = {k: v for k, v in todo.items() if k[0] == g}
             if not batch:
                 continue
+            for key, (idx, _, t, _) in batch.items():  # big cells: locally poor windows are out
+                ok = self._block_ok(key, idx, t)
+                if not ok.all():
+                    adj = self._delta(key, idx, prev).astype(np.float64)
+                    adj[~ok] = np.inf
+                    self.adjust[key] = adj
             self._assign(batch, prev)
-            if g == finest or cfg.big_max_cost is None:
+            if g == finest:
                 continue
             for key in batch:
                 cell = self.cells.get(key)
+                if cell is None:
+                    continue
                 best = float(self.costs[key][1][0])
-                if cell is None or cell.cost <= max(cfg.big_max_cost, best + cfg.big_slack):
+                cap = (
+                    np.inf
+                    if cfg.big_max_cost is None
+                    else max(cfg.big_max_cost, best + cfg.big_slack)
+                )
+                fits = self._block_ok(key, np.array([cell.cand]), batch[key][2])[0]
+                if cell.cost <= cap and fits:
                     continue
                 self._release(key)
                 del todo[key]
@@ -777,7 +821,7 @@ class GeoMatcher:
                 new = {}
                 for kid in self.kids(key):
                     for k in self._layout(kid, False)[1]:
-                        new[k] = self.costs[k]
+                        new[k] = (*self.costs[k][:2], self._now(k), self.targets[k[0]][1][k[1]])
                         hist = self.history.get(k) if hop else None
                         if hist:  # it was on screen last frame: same no-repeat rules
                             adj = np.zeros(len(new[k][0]))
@@ -788,6 +832,11 @@ class GeoMatcher:
 
     def _assign(self, todo: dict, prev: dict) -> None:
         """Greedy over (cell, candidate) pairs by adjusted cost (see ``_delta``)."""
+        for key, (idx, *_) in todo.items():
+            if key in self.avoid:
+                adj = self._delta(key, idx, prev).astype(np.float64)
+                adj[idx == self.avoid[key]] = np.inf
+                self.adjust[key] = adj
         pairs = []
         for key, (idx, val, _, _) in todo.items():
             v = val.astype(np.float64) + self._delta(key, idx, prev)
@@ -809,12 +858,14 @@ class GeoMatcher:
                 rows.update(zip(part, self.sets[g].cost(t, e, self.cfg.edge_weight), strict=True))
         for key in missing:
             row = rows[key]
-            banned = self.history[key][-1] if key in self.adjust and self.history.get(key) else -1
+            banned = [self.avoid[key]] if key in self.avoid else []
+            if key in self.adjust and self.history.get(key):
+                banned.append(self.history[key][-1])
             c = self._best_free(key, row, banned)
             if c is not None:
                 self._new_cell(key, c, float(row[c]), todo[key])
 
-    def _best_free(self, key, row: np.ndarray, banned: int) -> int | None:
+    def _best_free(self, key, row: np.ndarray, banned: list[int]) -> int | None:
         """Lowest-cost window (stable order) that is free on the ground and not ``banned``."""
         ws = self.sets[key[0]]
         radius = 0.3 * ws.cell_px[0] * self.cfg.gsd / ws.meta[:, 2]
@@ -830,7 +881,7 @@ class GeoMatcher:
             for s in range(0, len(order), 2_000):  # small chunks: a free one is usually early
                 c = order[s : s + 2_000]
                 ok = self.occ.free_many(ws.meta[c, 0], ws.meta[c, 1], radius[c], exclude=key)
-                ok &= c != banned
+                ok &= ~np.isin(c, banned)
                 if ok.any():
                     return int(c[np.argmax(ok)])
         return None
@@ -1015,6 +1066,178 @@ def _load_replay(paths: list[Path], frames_dir: Path, out: dict) -> tuple[int, i
     record = json.loads((frames_dir / "frames.json").read_text())
     index = next(i for i, f in enumerate(record["frames"]) if f["frame"] == nums[0])
     return index, len(nums)
+
+
+def _key(m: GeoMatcher, c: Cell) -> tuple[int, int]:
+    return c.grid, m.boxes[c.grid].index(c.box)
+
+
+def _fails_blocks(m: GeoMatcher, cells: list[Cell], ft: FrameTarget) -> bool:
+    """Does any big cell show a window the block rule (``block_max``) would rule out?"""
+    targets: dict = {}
+    for c in cells:
+        if c.grid >= m.cfg.block_grid:
+            continue
+        if c.grid not in targets:
+            targets[c.grid] = grid_targets(ft, c.grid, m.sets[c.grid].desc)[0]
+        key = _key(m, c)
+        if not m._block_ok(key, np.array([c.cand]), targets[c.grid][key[1]])[0]:
+            return True
+    return False
+
+
+def _seed(m: GeoMatcher, past: list[list[Cell]]) -> None:
+    """Put a fresh matcher in the state it would have after showing ``past`` (oldest first):
+    the last frame's cells and their ground, hop history and split flags."""
+    hist: dict = {}
+    for cells in past[-m.cfg.hop_memory :]:
+        shown = {_key(m, c): c.cand for c in cells}
+        hist = {k: (hist.get(k, []) + [v])[-m.cfg.hop_memory :] for k, v in shown.items()}
+    m.history = hist
+    for c in past[-1]:
+        key = _key(m, c)
+        m.cells[key] = cell = Cell(c.box, c.grid, c.cand)
+        m.occ.add(key, *m._disc(cell))
+        x, y = c.box[:2]
+        for g in m.levels[: m.levels.index(c.grid)]:  # every coarser cell above it was split
+            i = next(j for j, b in enumerate(m.boxes[g]) if b[0] <= x < b[2] and b[1] <= y < b[3])
+            m.split[(g, i)] = True
+    m.frame = len(past)
+
+
+def patch_runs(make_matcher, target, old: list[list[Cell]], *, join: int = 3,
+               max_extend: int = 60, done: dict | None = None, on_run=None):  # fmt: skip
+    """Re-match only the frames of ``old`` (cells per frame) that break the current block rule.
+
+    Failing frames, with gaps of at most ``join`` frames between them, form runs. Each run is
+    matched by a fresh matcher seeded with the frames before it (as finally shown), and runs on
+    past its end until its last frame shares no window, cell for cell, with the next kept frame
+    (no carry-over at the join). ``target(k)`` gives frame ``k``'s FrameTarget. ``done``: frames
+    already re-matched by an interrupted call (frame -> (cells, metrics)), kept as they are.
+    Returns (frame -> (cells, metrics) for the re-matched frames, stats).
+    """
+    n = len(old)
+    probe = make_matcher()
+    bad = [k for k in range(n) if _fails_blocks(probe, old[k], target(k))]
+    runs: list[list[int]] = []
+    for k in bad:
+        if runs and k - runs[-1][1] <= join + 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    new: dict = dict(done or {})
+
+    def final(k: int) -> list[Cell]:
+        return new[k][0] if k in new else old[k]
+
+    stats = {"failed": len(bad), "runs": len(runs), "extended": 0}
+    r = 0
+    while r < len(runs):
+        a, b = runs[r]
+        if all(k in new for k in range(a, b + 1)):  # finished before an interruption
+            r += 1
+            continue
+        m = make_matcher()
+        if a:
+            _seed(m, [final(k) for k in range(max(0, a - m.cfg.hop_memory), a)])
+        k = a
+        while True:
+            joins = k >= b and k + 1 < n and not (r + 1 < len(runs) and runs[r + 1][0] <= k + 1)
+            # the frame before a kept one: rule out, cell by cell, the windows that one shows
+            m.avoid = {_key(m, c): c.cand for c in old[k + 1]} if joins else {}
+            res = m.step(target(k))
+            new[k] = (res.cells, res.metrics)
+            if k < b:
+                k += 1
+                continue
+            if r + 1 < len(runs) and runs[r + 1][0] <= k + 1:  # reached the next run: merge
+                r += 1
+                b = runs[r][1]
+                k += 1
+                continue
+            shown = {(c.box, c.grid, c.cand) for c in res.cells}
+            if k + 1 >= n or not shown & {(c.box, c.grid, c.cand) for c in old[k + 1]}:
+                break
+            if k + 1 - runs[r][1] > max_extend:
+                raise RuntimeError(f"run ending at frame {runs[r][1]} would not join")
+            stats["extended"] += 1
+            b = k = k + 1
+        if on_run:
+            on_run(new, k)
+        r += 1
+    stats["rematched"] = len(new)
+    return new, stats
+
+
+def patch_geomosaic(scene_ids: list[str], frames_dir: Path, manifest: Path, out: Path,
+                    cfg: GeoConfig | None = None) -> dict:  # fmt: skip
+    """Write a replay manifest (for ``--replay``): ``manifest``'s frames, with those whose big
+    tiles break the block rule re-matched by ``patch_runs``. ``cfg`` defaults to the manifest's
+    own settings plus this version's defaults for settings it predates (the block rule).
+    Resumes from ``out`` if it holds an interrupted patch of the same manifest."""
+    old_m = json.loads(manifest.read_text())
+    if cfg is None:
+        names = {f.name for f in fields(GeoConfig)}
+        cfg = GeoConfig(**{k: tuple(v) if isinstance(v, list) else v
+                           for k, v in old_m["config"].items() if k in names})  # fmt: skip
+    rows = old_m["windows"]
+    old_frames = old_m["frames"]
+    old = [[Cell(tuple(c[:4]), rows[c[4]]["grid"], rows[c[4]]["cand"]) for c in f["cells"]]
+           for f in old_frames]  # fmt: skip
+    record = json.loads((frames_dir / "frames.json").read_text())
+    files = {f["frame"]: f["file"] for f in record["frames"]}
+    nums = [f["frame"] for f in old_frames]
+    size = tuple(old_m["output"]["size"])
+    scenes, sets = prepare(scene_ids, cfg, size, coverage_svy21())
+
+    def target(k: int) -> FrameTarget:
+        return extract(Image.open(frames_dir / files[nums[k]]), size)
+
+    def write(new: dict, through: int | None) -> None:
+        table = _WindowTable(scenes, sets, cfg)
+        frames = []
+        for k, f in enumerate(old_frames):
+            cells, metrics = new[k] if k in new else (old[k], f["metrics"])
+            frames.append({"frame": f["frame"], "cells": [[*c.box, table.ref(c)] for c in cells],
+                           "metrics": metrics})  # fmt: skip
+        doc = {
+            "source": manifest.name,
+            "patched": sorted(nums[k] for k in new),
+            "done_through": through,
+            "config": config_record(cfg),
+            "output": old_m["output"],
+            "windows": table.rows,
+            "frames": frames,
+        }  # fmt: skip (patchable again)
+        out.write_text(json.dumps(doc, separators=(",", ":")))
+
+    done = {}
+    if out.exists():
+        prev = json.loads(out.read_text())
+        if prev.get("source") == manifest.name and prev.get("done_through") is not None:
+            prow = prev["windows"]
+            at = {n: k for k, n in enumerate(nums)}
+            patched = set(prev["patched"])
+            for f in prev["frames"]:
+                k = at[f["frame"]]
+                if f["frame"] in patched and k <= at[prev["done_through"]]:
+                    cells = [Cell(tuple(c[:4]), prow[c[4]]["grid"], prow[c[4]]["cand"])
+                             for c in f["cells"]]  # fmt: skip
+                    done[k] = (cells, f["metrics"])
+            log.info("resuming: %d frames already re-matched", len(done))
+    t0 = time.perf_counter()
+
+    def on_run(new: dict, k: int) -> None:
+        write(new, nums[k])
+        log.info("patched through frame %d: %d frames re-matched (%.0fs)", nums[k], len(new),
+                 time.perf_counter() - t0)  # fmt: skip
+
+    new, stats = patch_runs(lambda: GeoMatcher(scenes, sets, cfg, size), target, old,
+                            done=done, on_run=on_run)  # fmt: skip
+    write(new, None)
+    stats["patch_s"] = round(time.perf_counter() - t0, 1)
+    log.info("patch written: %s %s", out.name, stats)
+    return stats
 
 
 class _WindowTable:

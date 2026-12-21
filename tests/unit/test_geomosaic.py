@@ -252,6 +252,75 @@ def test_big_tiles_split_rather_than_show_a_poor_window(world):
             assert res.metrics["tiles"] == len(m.boxes[finest])
 
 
+def test_big_tiles_never_hide_a_chunk_of_silhouette_at_their_edge(world):
+    """A white patch filling one corner block: the whole-frame tile's mean cost is low, but it
+    would leave a chunk of the patch out. The block rule makes the frame split instead."""
+    scenes, sets = world
+    img = Image.new("RGB", SIZE)
+    ImageDraw.Draw(img).rectangle((0, 0, 40, 30), fill=(255, 255, 255))
+    ft = G.extract(img, SIZE)
+    drawn = {}
+    for block_max in (None, 0.15):
+        cfg = _cfg(coarse=(1,), motion="hop", block_grid=4, block_max=block_max)
+        m = G.GeoMatcher(scenes, sets, cfg, SIZE)
+        for _ in range(4):
+            res = m.step(ft)
+            if block_max is not None:  # every big tile's window fits block by block
+                for c in res.cells:
+                    if c.grid < 4:
+                        key = (c.grid, m.boxes[c.grid].index(c.box))
+                        assert m._block_ok(key, np.array([c.cand]), m.costs[key][2])[0]
+        comp = G.GeoCompositor(scenes, sets, cfg, SIZE)
+        comp.render(res.cells)
+        drawn[block_max] = (min(c.grid for c in res.cells), comp.urban[:30, :40].mean())
+    assert drawn[None][0] == 1 and drawn[None][1] < 0.9  # the old rule hid part of the patch
+    assert drawn[0.15][0] > 1 and drawn[0.15][1] > 0.95
+
+
+def test_block_rule_judges_this_frames_target_not_the_cached_one(world):
+    """Candidate lists are refreshed only when a target moves more than ``sticky`` on average;
+    a patch creeping into one block moves less than that. Big tiles must still fit this frame."""
+    scenes, sets = world
+    m = G.GeoMatcher(scenes, sets, _cfg(coarse=(1,), motion="hop", block_grid=4), SIZE)
+    for w in range(0, 48, 3):
+        img = Image.new("RGB", SIZE)
+        if w:
+            ImageDraw.Draw(img).rectangle((0, 0, w, 30), fill=(255, 255, 255))
+        for c in m.step(G.extract(img, SIZE)).cells:
+            if c.grid < 4:
+                key = (c.grid, m.boxes[c.grid].index(c.box))
+                assert m._block_ok(key, np.array([c.cand]), m._now(key))[0], (w, c.grid)
+
+
+def test_patch_rematches_only_failing_frames_and_joins_without_carry_over(world):
+    scenes, sets = world
+    corner = Image.new("RGB", SIZE)
+    ImageDraw.Draw(corner).rectangle((0, 0, 40, 30), fill=(255, 255, 255))
+    black = Image.new("RGB", SIZE)
+    seq = [black] * 3 + [corner] * 3 + [black] * 3  # whole-frame tiles, then the patch
+    fts = [G.extract(img, SIZE) for img in seq]
+    before = G.GeoMatcher(scenes, sets, _cfg(coarse=(1,), motion="hop", block_max=None), SIZE)
+    old = [before.step(ft).cells for ft in fts]  # rendered before the block rule
+    cfg = _cfg(coarse=(1,), motion="hop", block_grid=4)
+    made = []
+
+    def make():
+        made.append(G.GeoMatcher(scenes, sets, cfg, SIZE))
+        return made[-1]
+
+    new, stats = G.patch_runs(make, lambda k: fts[k], old)
+    assert stats["failed"] == 3 and {3, 4, 5} <= set(new)
+    final = [new[k][0] if k in new else old[k] for k in range(9)]
+    assert all(k in new for k in range(9) if G._fails_blocks(made[0], old[k], fts[k]))
+    assert not any(G._fails_blocks(made[0], final[k], fts[k]) for k in range(9))
+    assert 0 not in new  # frames before the first failure stay as they were
+    for a, b in zip(final[:-1], final[1:], strict=True):  # no carry-over, at both joins too
+        assert not {(c.box, c.grid, c.cand) for c in a} & {(c.box, c.grid, c.cand) for c in b}
+    made.clear()
+    again, _ = G.patch_runs(make, lambda k: fts[k], old, done=new)  # resume: nothing to redo
+    assert len(made) == 1 and again.keys() == new.keys()
+
+
 def test_hop_changes_every_cell_rarely_repeats_recent_windows_and_reuses_neighbours(world):
     scenes, sets = world
     cfg = _cfg(motion="hop", hop_memory=4)

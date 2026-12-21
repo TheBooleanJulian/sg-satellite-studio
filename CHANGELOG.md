@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-21
+
+The v4 render (v3 with every big tile passing the block rule, made with `geomosaic-patch`) is
+live: pixel agreement 0.936, white IoU 0.802, no carry-over; 8.3 h of compute instead of a
+full re-render.
 
 ### Fixed (big tiles leaving gaps, 2026-12-13)
 - Big tiles no longer leave a chunk of the silhouette out at their edge. The split rule of
@@ -15,7 +19,8 @@
 - `geomosaic-patch`: re-match only the frames of a finished render whose big tiles break the
   block rule, instead of a full re-render. Failing frames (with gaps of up to 3 frames) form
   runs; each run starts from the frames before it (windows, ground, hop history) and runs on
-  until its last frame shares no window with the next kept frame. Writes a manifest that
+  until its last frame shares no window with the next kept frame (the run's joining frame rules
+  out, cell by cell, the next kept frame's windows). Writes a manifest that
   `geomosaic --replay` renders; resumes if interrupted.
 - Time spent (hands-on and rendering) in the README, `handover.md` and the site's new "Making
   of" section. The site's "How a frame is made" now describes the quadtree and hop motion.

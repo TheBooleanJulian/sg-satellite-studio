@@ -4,4 +4,4 @@ Kept independent of any API or UI (spec section 10). The command-line entry poin
 ``python -m sg_satellite.cli``.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

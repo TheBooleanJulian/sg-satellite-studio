@@ -69,4 +69,4 @@ Geographic intelligence (map endpoint), web app, hardening. Not started.
    a 16:9 frame when columns equal rows. Measured default: 32×32 grid, 480×270 m tiles.
 4. **Type checking.** None yet; formatter, linter and type checker are an open fleet-wide decision.
 5. **GitHub repository:** created as public `TheBooleanJulian/sg-satellite-studio` on 2026-12-07
-   (AGPLv3 + commercial, tbj-brand tool tier).
+   (AGPLv3 + commercial, thebooleanjulian-brand tool tier).

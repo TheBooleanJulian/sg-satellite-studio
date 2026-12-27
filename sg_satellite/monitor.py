@@ -27,7 +27,7 @@ FONTS = Path(__file__).parent / "assets" / "fonts"
 PANEL_W = 480
 PAD = 18
 
-# Unified UI, dark (tbj-brand tokens)
+# Unified UI, dark (thebooleanjulian-brand tokens)
 BG = (5, 6, 13)
 SURFACE = (11, 14, 26)
 RAISED = (18, 22, 41)
